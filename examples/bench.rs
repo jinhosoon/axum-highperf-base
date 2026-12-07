@@ -71,7 +71,7 @@ fn generate_paper(i: usize) -> CreateItem {
 }
 
 /// Baseline 비교용 단순 선형 전수 탐색 (O(N))
-fn linear_scan_search(items: &[Item], query_terms: &[&str], limit: usize) -> Vec<Uuid> {
+fn linear_scan_search(items: &[Arc<Item>], query_terms: &[&str], limit: usize) -> Vec<Uuid> {
     let mut hits: Vec<(Uuid, usize)> = Vec::new();
     for item in items {
         let title_lower = item.title.as_str().to_lowercase();
@@ -164,14 +164,14 @@ async fn main() {
 
     // ── Benchmark 2: Single RwLock<HashMap> vs 64-Shard RwLock (80% Read / 20% Write) ──
     let seed_ids: Arc<Vec<Uuid>> = Arc::new(raw_items.iter().take(1024).map(|i| i.id).collect());
-    let sample_item = Arc::new(raw_items[0].clone());
+    let sample_item = Arc::clone(&raw_items[0]);
 
     // 2a. Single global RwLock
     let single_map: Arc<RwLock<HashMap<Uuid, Item>>> = Arc::new(RwLock::new(
         raw_items
             .iter()
             .take(1024)
-            .map(|i| (i.id, i.clone()))
+            .map(|i| (i.id, (**i).clone()))
             .collect(),
     ));
     let single_start = Instant::now();
@@ -203,7 +203,7 @@ async fn main() {
         Arc::new(std::array::from_fn(|_| RwLock::new(HashMap::new())));
     for item in raw_items.iter().take(1024) {
         let idx = (item.id.as_bytes()[0] as usize) & (NUM_SHARDS - 1);
-        sharded_map[idx].write().await.insert(item.id, item.clone());
+        sharded_map[idx].write().await.insert(item.id, (**item).clone());
     }
     let sharded_start = Instant::now();
     let mut shard_handles = Vec::with_capacity(CONCURRENCY_TASKS);

@@ -272,3 +272,84 @@ async fn crud_and_bm25_search_pipeline_work_end_to_end() {
     let after_del_hits = read_json(after_del.into_body()).await;
     assert!(after_del_hits.as_array().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn internal_probe_and_rif_load_shedding_work() {
+    // 1. 정상 max_concurrency 환경: API 호출 후 /internal/probe가 200과 RIF/완료 집계를 반환하는지 검증
+    let normal_cfg = test_config(None);
+    let app = create_router(ItemRepo::in_memory(), &normal_cfg);
+
+    let api_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/items")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(api_res.status(), StatusCode::OK);
+
+    let probe_res = app
+        .oneshot(
+            Request::builder()
+                .uri("/internal/probe")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(probe_res.status(), StatusCode::OK);
+    let snap = read_json(probe_res.into_body()).await;
+    assert_eq!(snap["rif"].as_u64().unwrap(), 0);
+    assert_eq!(
+        snap["max_rif"].as_u64().unwrap(),
+        normal_cfg.max_concurrency as u64
+    );
+    assert_eq!(snap["completed_total"].as_u64().unwrap(), 1);
+    assert_eq!(snap["shed_total"].as_u64().unwrap(), 0);
+
+    // 2. max_concurrency = 0 과부하 상태: /api/items는 503 Load Shedding, /internal/probe와 /health는 계속 200 응답
+    let mut saturated_cfg = test_config(None);
+    saturated_cfg.max_concurrency = 0;
+    let saturated_app = create_router(ItemRepo::in_memory(), &saturated_cfg);
+
+    let shed_res = saturated_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/items")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(shed_res.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let health_res = saturated_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health_res.status(), StatusCode::OK);
+
+    let probe_after = saturated_app
+        .oneshot(
+            Request::builder()
+                .uri("/internal/probe")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(probe_after.status(), StatusCode::OK);
+    let snap_after = read_json(probe_after.into_body()).await;
+    assert_eq!(snap_after["rif"].as_u64().unwrap(), 0);
+    assert!(snap_after["shed_total"].as_u64().unwrap() >= 1);
+}

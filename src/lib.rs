@@ -8,4 +8,5 @@ pub mod telemetry;
 pub use cli::run_healthcheck;
 pub use config::AppConfig;
 pub use http::create_router;
+pub use http::probe::{LoadTracker, ProbeSnapshot};
 pub use store::{InMemoryItemRepository, ItemRepo};

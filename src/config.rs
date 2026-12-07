@@ -35,12 +35,17 @@ impl AppConfig {
             .filter(|k| !k.is_empty())
             .map(Arc::from);
 
+        let max_concurrency = std::env::var("MAX_CONCURRENCY")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1024);
+
         Self {
             host,
             port,
             allowed_origins,
             api_key,
-            max_concurrency: 1024,
+            max_concurrency,
             request_timeout_secs: 10,
         }
     }

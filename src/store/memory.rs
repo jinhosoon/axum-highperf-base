@@ -172,10 +172,12 @@ fn shard_index(id: Uuid) -> usize {
     (mixed as usize) & (NUM_SHARDS - 1)
 }
 
+type ShardMap = RwLock<HashMap<Uuid, Arc<Item>>>;
+
 /// Outbound Adapter: 64-Shard `RwLock` + 인메모리 역색인(BM25) 기반 고동시성 저장소
 #[derive(Debug, Clone)]
 pub struct InMemoryItemRepository {
-    shards: Arc<[RwLock<HashMap<Uuid, Item>>; NUM_SHARDS]>,
+    shards: Arc<[ShardMap; NUM_SHARDS]>,
     index: Arc<RwLock<InvertedIndex>>,
     count: Arc<AtomicUsize>,
 }
@@ -206,22 +208,22 @@ impl InMemoryItemRepository {
 }
 
 impl ItemRepository for InMemoryItemRepository {
-    async fn find_all(&self) -> Result<Vec<Item>, AppError> {
+    async fn find_all(&self) -> Result<Vec<Arc<Item>>, AppError> {
         let mut items = Vec::with_capacity(self.len());
         for shard in self.shards.iter() {
             let guard = shard.read().await;
-            items.extend(guard.values().cloned());
+            items.extend(guard.values().map(Arc::clone));
         }
         Ok(items)
     }
 
-    async fn find_by_id(&self, id: Uuid) -> Result<Option<Item>, AppError> {
+    async fn find_by_id(&self, id: Uuid) -> Result<Option<Arc<Item>>, AppError> {
         let guard = self.shards[shard_index(id)].read().await;
-        Ok(guard.get(&id).cloned())
+        Ok(guard.get(&id).map(Arc::clone))
     }
 
-    async fn create(&self, input: CreateItem) -> Result<Item, AppError> {
-        let item = Item::try_new(input)?;
+    async fn create(&self, input: CreateItem) -> Result<Arc<Item>, AppError> {
+        let item = Arc::new(Item::try_new(input)?);
 
         // Lock-free CAS로 최대 저장 용량 원자적 예약
         let mut current = self.count.load(Ordering::Acquire);
@@ -244,7 +246,7 @@ impl ItemRepository for InMemoryItemRepository {
 
         {
             let mut shard = self.shards[shard_index(item.id)].write().await;
-            shard.insert(item.id, item.clone());
+            shard.insert(item.id, Arc::clone(&item));
         }
         {
             let mut idx = self.index.write().await;
@@ -254,15 +256,17 @@ impl ItemRepository for InMemoryItemRepository {
         Ok(item)
     }
 
-    async fn update(&self, id: Uuid, input: UpdateItem) -> Result<Item, AppError> {
+    async fn update(&self, id: Uuid, input: UpdateItem) -> Result<Arc<Item>, AppError> {
         let (old_item, updated_item) = {
             let mut shard = self.shards[shard_index(id)].write().await;
-            let item = shard
+            let existing = shard
                 .get_mut(&id)
                 .ok_or_else(|| AppError::NotFound(format!("Item with id '{}' not found", id)))?;
-            let old = item.clone();
-            item.apply_update(input)?;
-            (old, item.clone())
+            let mut next = (**existing).clone();
+            next.apply_update(input)?;
+            let updated = Arc::new(next);
+            let old = std::mem::replace(existing, Arc::clone(&updated));
+            (old, updated)
         };
 
         {
@@ -303,7 +307,7 @@ impl ItemRepository for InMemoryItemRepository {
             let guard = self.shards[shard_index(doc_id)].read().await;
             if let Some(item) = guard.get(&doc_id) {
                 results.push(ScoredItem {
-                    item: item.clone(),
+                    item: Arc::clone(item),
                     score,
                 });
             }
