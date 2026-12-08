@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/async-solver-lab"]
+members = [".", "crates/async-solver-lab", "crates/grpc-service"]
 resolver = "2"
 
 [workspace.dependencies]

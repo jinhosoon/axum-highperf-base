@@ -26,3 +26,6 @@ graphify-out/
 # Nix build symlink
 result
 result-*
+
+# Personal local notes (keep locally, untrack from git)
+docs/career-ops-asteromorph.md

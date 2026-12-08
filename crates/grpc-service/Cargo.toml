@@ -1,0 +1,22 @@
+[package]
+name = "grpc-service"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rust-api = { path = "../.." }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+tonic = "0.14"
+tonic-prost = "0.14"
+prost = "0.14"
+tokio-stream = { version = "0.1", features = ["net"] }
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+http-body-util = "0.1"
+axum = "0.8"
+
+[build-dependencies]
+tonic-prost-build = "0.14"
