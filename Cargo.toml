@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/grpc-service", "crates/prequal-lb"]
+members = [".", "crates/grpc-service"]
 resolver = "2"
 
 [workspace.dependencies]

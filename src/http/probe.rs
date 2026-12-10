@@ -12,7 +12,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-/// Snapshot returned by `GET /internal/probe` for Prequal load-balancer probing.
+/// Snapshot returned by `GET /internal/probe` exposing lock-free in-flight load metrics.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProbeSnapshot {
     pub rif: usize,

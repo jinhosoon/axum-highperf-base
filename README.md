@@ -1,6 +1,6 @@
-# axum-highperf-base (Rust REST · gRPC · Prequal L7 Proxy & In-Memory BM25 Search)
+# axum-highperf-base (Rust REST · gRPC & In-Memory BM25 Search Engine)
 
-> Axum 0.8 기반 고성능 비동기 백엔드 + `Arc<Item>` 64-Shard `RwLock` + 인메모리 역색인(Okapi BM25) + `tonic` gRPC 스트리밍 + Google NSDI 2024 Prequal L7 리버스 프록시 + Nix Flake + Argo CD GitOps 파이프라인
+> Axum 0.8 기반 고성능 비동기 백엔드 + `Arc<Item>` 64-Shard `RwLock` + 인메모리 역색인(Okapi BM25) + CAS RIF 백프레셔 + `tonic` gRPC 스트리밍 + Nix Flake + Argo CD GitOps 파이프라인
 
 ![Rust](https://img.shields.io/badge/Rust-000000?style=for-the-badge&logo=rust&logoColor=white)
 ![Axum](https://img.shields.io/badge/Axum-0.8-orange?style=for-the-badge)
@@ -12,9 +12,8 @@
 ## 아키텍처
 
 ```text
-Client ──▶ prequal-lb (L7 HTTP Proxy, 비동기 /internal/probe + HCL 분산)
-              └──▶ rust-api (Axum REST + Arc<Item> 64-Shard + Okapi BM25 + RIF Backpressure)
-Client ──▶ grpc-service (tonic HTTP/2 + Protobuf Unary CRUD & SearchItemsStream)
+Client (REST HTTP/1.1) ──▶ rust-api (Axum REST + Arc<Item> 64-Shard + Okapi BM25 + RIF Backpressure)
+Client (gRPC HTTP/2)   ──▶ grpc-service (tonic + Protobuf Unary CRUD & SearchItemsStream)
 
 CI/CD: Developer → GitHub → GitHub Actions (RustSec + cargo test --workspace) → GHCR → k8s/ → Argo CD → Kubernetes HPA
 ```
@@ -23,9 +22,8 @@ CI/CD: Developer → GitHub → GitHub Actions (RustSec + cargo test --workspace
 
 | 크레이트 / 바이너리 | 역할 | 프로토콜 / 포트 |
 |---|---|---|
-| `rust-api` (`src/`) | 코어 도메인, `Arc<Item>` 64-Shard `RwLock` + Okapi BM25, REST API, CAS RIF Backpressure & `/internal/probe` | HTTP/1.1 (`PORT=8080`) |
-| `grpc-service` (`crates/grpc-service/`) | `ItemRepo` 재사용 `tonic` 0.14 gRPC 서버 (`Create/Get/Delete`, `SearchItemsStream`), `TCP_NODELAY` 적용 | HTTP/2 gRPC (`GRPC_PORT=50051`) |
-| `prequal-lb` (`crates/prequal-lb/`) | Google NSDI 2024 Prequal 알고리즘 기반 L7 HTTP 리버스 프록시 (`<= cutoff_rif` HCL + P2C 폴백 + 지연시간 피기백) | HTTP/1.1 (`LB_PORT=8000`) |
+| `rust-api` (`src/`) | 코어 도메인, `Arc<Item>` 64-Shard `RwLock` + Okapi BM25, REST API, Lock-free CAS RIF Backpressure & `/internal/probe` | HTTP/1.1 (`PORT=8080`) |
+| `grpc-service` (`crates/grpc-service/`) | `ItemRepo` 재사용 `tonic` 0.14 gRPC 서버 (`Create/Get/Delete`, `SearchItemsStream`), accepted 소켓 `TCP_NODELAY` 적용 | HTTP/2 gRPC (`GRPC_PORT=50051`) |
 
 ## 기술 스택
 
@@ -33,7 +31,7 @@ CI/CD: Developer → GitHub → GitHub Actions (RustSec + cargo test --workspace
 |---|---|
 | **백엔드 / 타입 설계** | Rust, Axum 0.8, Tokio, `thiserror`, Newtype (`ItemTitle`, `ItemContent`, `SearchQuery`), 닫힌 `enum ItemRepo` 정적 다형성 |
 | **검색 / 동시성 엔진** | 외부 검색 크레이트 없는 **인메모리 역색인(Inverted Index) + Okapi BM25** ($k_1=1.2, b=0.75$, 제목 가중치 2x), **`Arc<Item>` 64-Shard `RwLock`** |
-| **과부하 보호 / 분산** | Lock-free CAS `LoadTracker` (Future 취소 안전 RAII `RifGuard`), Fail-Fast `503` Load Shedding, **`prequal-lb` (비동기 `/internal/probe` + HCL)** |
+| **과부하 보호** | Lock-free CAS `LoadTracker` (Future 취소 안전 RAII `RifGuard`), Fail-Fast `503` Load Shedding, `GET /internal/probe` |
 | **gRPC / 스트리밍** | `tonic` 0.14 + `prost` 0.14 (`proto/items.proto`), Unary CRUD & BM25 `SearchItemsStream`, accepted 소켓 `TCP_NODELAY` |
 | **미들웨어** | Tower (`ConcurrencyLimit`, `Timeout`, `Compression`, `CORS`, `Trace`) |
 | **재현 가능 빌드** | Nix Flakes (`flake.nix` — `devShells.default`, `packages.default`) |
@@ -74,9 +72,6 @@ cargo run --release -p rust-api
 
 # 2) gRPC 서버 실행 (0.0.0.0:50051)
 cargo run --release -p grpc-service
-
-# 3) Prequal L7 리버스 프록시 실행 (여러 백엔드 앞단, http://0.0.0.0:8000)
-UPSTREAMS="http://127.0.0.1:8080,http://127.0.0.1:8081" cargo run --release -p prequal-lb
 ```
 
 ### Nix Flakes 재현 가능 빌드/개발 환경
@@ -106,7 +101,7 @@ docker run -p 8080:8080 rust-api
 | Method | Endpoint | 설명 | 인증 (`API_KEY` 설정 시) |
 |---|---|---|---|
 | `GET` | `/health` | 헬스체크 (Liveness/Readiness Probe) | 불필요 |
-| `GET` | `/internal/probe` | 현재 인플라이트 `rif`, `max_concurrency`, `latency_ema_us`, `total_shed` 스냅샷 | 불필요 |
+| `GET` | `/internal/probe` | 현재 인플라이트 부하 스냅샷 (`rif`, `max_rif`, `latency_ema_us`, `completed_total`, `shed_total`) | 불필요 |
 | `GET` | `/api/items` | 전체 아이템 조회 | 불필요 |
 | `GET` | `/api/items/search?q=<keyword>&limit=<n>` | **역색인 + Okapi BM25 랭킹 검색** (`limit`: 1~100, 기본 10) | 불필요 |
 | `GET` | `/api/items/{id}` | 단일 아이템 조회 | 불필요 |
@@ -130,9 +125,6 @@ docker run -p 8080:8080 rust-api
 | `rust-api` | `API_KEY` | *(미설정 시 비활성화)* | 쓰기 요청(`POST`/`PUT`/`DELETE`) 보호용 API 키 |
 | `rust-api` | `MAX_CONCURRENCY` | `1024` | RIF 백프레셔 / `503` Load Shedding 임계치 |
 | `grpc-service` | `GRPC_HOST` / `GRPC_PORT` | `0.0.0.0` / `50051` | gRPC 서버 바인딩 호스트 및 포트 |
-| `prequal-lb` | `LB_HOST` / `LB_PORT` | `0.0.0.0` / `8000` | Prequal 리버스 프록시 바인딩 호스트 및 포트 |
-| `prequal-lb` | `UPSTREAMS` | `http://127.0.0.1:8080` | 쉼표로 구분된 백엔드 `rust-api` URL 목록 |
-| `prequal-lb` | `PREQUAL_HOT_QUANTILE` | `0.75` | HCL Hot/Cold 분류 임계 분위수 (`0.0~1.0`) |
 
 ### 요청 예시
 
@@ -156,7 +148,7 @@ curl http://localhost:8080/internal/probe
 
 ## 프로젝트 구조 (Cargo Workspace 아키텍처)
 
-> 타입 주도 도메인 설계(Newtype · `thiserror`), 제네릭 전염 없는 닫힌 `enum ItemRepo` 정적 디스패치, Tower 미들웨어 구성(Composition)을 코어로 두고 `grpc-service`와 `prequal-lb`가 `rust-api`의 도메인/스토리지/프로브 계약을 재사용합니다.
+> 타입 주도 도메인 설계(Newtype · `thiserror`), 제네릭 전염 없는 닫힌 `enum ItemRepo` 정적 디스패치, Tower 미들웨어 구성(Composition)을 코어로 두고 `grpc-service`가 `rust-api`의 도메인/스토리지 계약을 재사용합니다.
 
 ```text
 ├── src/                                # [Core & REST API (`rust-api`)]
@@ -179,11 +171,9 @@ curl http://localhost:8080/internal/probe
 │       ├── probe.rs                    # Lock-free CAS LoadTracker, RAII RifGuard, 503 Load Shedding
 │       └── error.rs                    # AppError -> HTTP JSON 응답 변환
 ├── crates/
-│   ├── grpc-service/                   # [gRPC Adapter] tonic HTTP/2 + Protobuf 서버
-│   │   ├── build.rs
-│   │   ├── proto/items.proto
-│   │   └── src/{lib.rs,main.rs}
-│   └── prequal-lb/                     # [L7 Reverse Proxy] Google NSDI 2024 Prequal 프록시
+│   └── grpc-service/                   # [gRPC Adapter] tonic HTTP/2 + Protobuf 서버
+│       ├── build.rs
+│       ├── proto/items.proto
 │       └── src/{lib.rs,main.rs}
 ├── tests/
 │   └── integration_test.rs             # REST, API Key 인증, RIF Shedding, Probe 통합 테스트
@@ -259,5 +249,5 @@ curl http://localhost:8080/internal/probe
 
 이 프로젝트는 **Antigravity (AI Coding Agent)** 및 **MCP 생태계**(`Notion`, `GitHub`, `Context7`, `Sequential Thinking`, `Graphify`)와 페어 프로그래밍 형태로 설계·검증되었습니다.
 
-- **역할 분담 (Human-in-the-Loop)**: 아키텍처 의사결정(헥사고날 → Idiomatic Rust `enum` 다형성·Newtype 전환), 성능 병목 가설 수립(역색인+BM25, `Arc<Item>` 64-Shard `RwLock`, Prequal HCL 프록시), 실측 검증 및 Kubernetes/Argo CD 트러블슈팅(`RUSTSEC-2026-0543` `jiff` 전환, HPA vs Argo CD `selfHeal` 충돌 해결)의 최종 판단과 검증은 개발자가 직접 주도했습니다.
+- **역할 분담 (Human-in-the-Loop)**: 아키텍처 의사결정(헥사고날 → Idiomatic Rust `enum` 다형성·Newtype 전환), 성능 병목 가설 수립(역색인+BM25, `Arc<Item>` 64-Shard `RwLock`, CAS RIF 백프레셔), 실측 검증 및 Kubernetes/Argo CD 트러블슈팅(`RUSTSEC-2026-0543` `jiff` 전환, HPA vs Argo CD `selfHeal` 충돌 해결)의 최종 판단과 검증은 개발자가 직접 주도했습니다.
 - **재현성과 검증 원칙**: 모든 변경 코드는 `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `nix build`, `fortio` 인클러스터 부하 테스트를 통해 실제 실행 결과로 검증했습니다.
