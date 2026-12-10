@@ -468,8 +468,8 @@ mod tests {
 
     #[test]
     fn spawn_blocking_prevents_probe_p99_starvation() {
-        let blocked = run_cpu_blocking_on_async(4, 8, 25);
-        let offloaded = run_cpu_offloaded_spawn_blocking(4, 8, 25);
+        let blocked = run_cpu_blocking_on_async(4, 16, 30);
+        let offloaded = run_cpu_offloaded_spawn_blocking(4, 16, 30);
 
         assert!(
             offloaded.p99_ms < blocked.p99_ms,
