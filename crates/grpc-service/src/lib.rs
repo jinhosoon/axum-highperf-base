@@ -132,6 +132,39 @@ impl ItemService for GrpcItemService {
     }
 }
 
+fn nodelay_incoming(
+    listener: TcpListener,
+) -> impl tokio_stream::Stream<Item = std::io::Result<tokio::net::TcpStream>> {
+    // `serve_with_incoming*` ignores Server::tcp_nodelay, so set TCP_NODELAY explicitly
+    // on accepted sockets to avoid 40ms Linux Delayed ACK + Nagle stalls on HTTP/2 frames.
+    TcpListenerStream::new(listener).map(|res| {
+        res.inspect(|stream| {
+            let _ = stream.set_nodelay(true);
+        })
+    })
+}
+
+/// Runs the gRPC server on `bind_addr` with `TCP_NODELAY` and graceful shutdown.
+pub async fn serve_grpc<F>(
+    bind_addr: SocketAddr,
+    repo: impl Into<ItemRepo>,
+    shutdown: F,
+) -> Result<(), Box<dyn Error + Send + Sync>>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let listener = TcpListener::bind(bind_addr).await?;
+    let local_addr = listener.local_addr()?;
+    let service = ItemServiceServer::new(GrpcItemService::new(repo));
+
+    tracing::info!("🚀 gRPC server listening on {local_addr}");
+    Server::builder()
+        .add_service(service)
+        .serve_with_incoming_shutdown(nodelay_incoming(listener), shutdown)
+        .await?;
+    Ok(())
+}
+
 /// Spawns a live gRPC server on an ephemeral loopback port (`127.0.0.1:0`) with `TCP_NODELAY`.
 pub async fn spawn_grpc_server(
     repo: impl Into<ItemRepo>,
@@ -139,14 +172,7 @@ pub async fn spawn_grpc_server(
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let service = ItemServiceServer::new(GrpcItemService::new(repo));
-
-    // `serve_with_incoming` ignores Server::tcp_nodelay, so set TCP_NODELAY explicitly
-    // on accepted sockets to avoid 40ms Linux Delayed ACK + Nagle stalls on HTTP/2 frames.
-    let incoming = TcpListenerStream::new(listener).map(|res| {
-        res.inspect(|stream| {
-            let _ = stream.set_nodelay(true);
-        })
-    });
+    let incoming = nodelay_incoming(listener);
 
     let handle = tokio::spawn(async move {
         let _ = Server::builder()
@@ -156,15 +182,6 @@ pub async fn spawn_grpc_server(
     });
 
     Ok((addr, handle))
-}
-
-/// Computes nearest-rank percentile on a pre-sorted slice.
-pub fn percentile(sorted: &[f64], p: f64) -> f64 {
-    if sorted.is_empty() {
-        return 0.0;
-    }
-    let idx = ((sorted.len() as f64 - 1.0) * p).round() as usize;
-    sorted[idx.min(sorted.len() - 1)]
 }
 
 #[cfg(test)]

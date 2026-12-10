@@ -36,18 +36,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "async-solver-lab"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "rust-api",
- "serde",
- "serde_json",
- "tokio",
- "uuid",
-]
-
-[[package]]
 name = "async-trait"
 version = "0.1.92"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -292,19 +280,14 @@ dependencies = [
 name = "grpc-service"
 version = "0.1.0"
 dependencies = [
- "axum",
- "http-body-util",
- "hyper",
- "hyper-util",
  "prost",
  "rust-api",
- "serde",
- "serde_json",
  "tokio",
  "tokio-stream",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+ "tracing",
  "uuid",
 ]
 
@@ -729,11 +712,11 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "libc",
  "rust-api",
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

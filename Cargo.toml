@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/async-solver-lab", "crates/grpc-service", "crates/prequal-lb"]
+members = [".", "crates/grpc-service", "crates/prequal-lb"]
 resolver = "2"
 
 [workspace.dependencies]
@@ -8,6 +8,7 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
 thiserror = "2"
+tracing = "0.1"
 
 [package]
 name = "rust-api"
@@ -20,7 +21,7 @@ tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }
-tracing = "0.1"
+tracing = { workspace = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tower = { version = "0.5", features = ["limit", "timeout"] }
 tower-http = { version = "0.6", features = ["cors", "trace", "compression-gzip"] }

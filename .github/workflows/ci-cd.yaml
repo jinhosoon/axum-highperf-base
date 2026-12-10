@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "src/**"
+      - "crates/**"
       - "tests/**"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -46,10 +47,13 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-
 
+      - name: Install Protobuf compiler
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler
+
       - name: Build & Test
         run: |
-          cargo build --release
-          cargo test --release
+          cargo build --workspace --release
+          cargo test --workspace --release
 
   # ── Docker 이미지 빌드 & Push ──
   docker-push:
