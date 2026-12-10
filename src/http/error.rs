@@ -7,9 +7,19 @@ use serde_json::json;
 
 use crate::domain::error::AppError;
 
-impl IntoResponse for AppError {
+/// Local HTTP adapter newtype wrapping `domain::AppError` to satisfy Rust's orphan rule.
+#[derive(Debug)]
+pub struct HttpError(pub AppError);
+
+impl From<AppError> for HttpError {
+    fn from(err: AppError) -> Self {
+        Self(err)
+    }
+}
+
+impl IntoResponse for HttpError {
     fn into_response(self) -> Response {
-        let (status, message) = match self {
+        let (status, message) = match self.0 {
             AppError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
             AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg),
             AppError::Unauthorized(msg) => (StatusCode::UNAUTHORIZED, msg),

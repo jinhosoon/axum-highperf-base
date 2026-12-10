@@ -22,7 +22,8 @@ CI/CD: Developer → GitHub → GitHub Actions (RustSec + cargo test --workspace
 
 | 크레이트 / 바이너리 | 역할 | 프로토콜 / 포트 |
 |---|---|---|
-| `rust-api` (`src/`) | 코어 도메인, `Arc<Item>` 64-Shard `RwLock` + Okapi BM25, REST API, Lock-free CAS RIF Backpressure & `/internal/probe` | HTTP/1.1 (`PORT=8080`) |
+| `domain` (`crates/domain/`) | 외부 웹/DB 의존성 없는 순수 도메인 (`Item`, Newtype, `PageCursor`/`ItemPage`, `AppError`, `ItemRepository` Port) | Library Crate |
+| `rust-api` (`src/`) | 코어 어댑터, `Arc<Item>` 64-Shard `RwLock` + Top-K `BinaryHeap` BM25 + `BTreeSet` Keyset 페이징, CAS RIF Backpressure & `/internal/probe` | HTTP/1.1 (`PORT=8080`) |
 | `grpc-service` (`crates/grpc-service/`) | `ItemRepo` 재사용 `tonic` 0.14 gRPC 서버 (`Create/Get/Delete`, `SearchItemsStream`), accepted 소켓 `TCP_NODELAY` 적용 | HTTP/2 gRPC (`GRPC_PORT=50051`) |
 
 ## 기술 스택
@@ -104,7 +105,7 @@ docker run -p 8080:8080 rust-api
 |---|---|---|---|
 | `GET` | `/health` | 헬스체크 (Liveness/Readiness Probe) | 불필요 |
 | `GET` | `/internal/probe` | 현재 인플라이트 부하 스냅샷 (`rif`, `max_rif`, `latency_ema_us`, `completed_total`, `shed_total`) | 불필요 |
-| `GET` | `/api/items` | 전체 아이템 조회 | 불필요 |
+| `GET` | `/api/items?limit=<n>&cursor=<c>` | **Keyset(Cursor) 페이징 조회** (`(created_at DESC, id DESC)`, `limit`: 1~100, 기본 20 → `ItemPage`) | 불필요 |
 | `GET` | `/api/items/search?q=<keyword>&limit=<n>` | **역색인 + Okapi BM25 랭킹 검색** (`limit`: 1~100, 기본 10) | 불필요 |
 | `GET` | `/api/items/{id}` | 단일 아이템 조회 | 불필요 |
 | `POST` | `/api/items` | 아이템 생성 (저장소 + 역색인 동기화) | `x-api-key` 또는 `Bearer` 토큰 |
@@ -122,10 +123,11 @@ docker run -p 8080:8080 rust-api
 
 | 서비스 | 환경변수 | 기본값 | 설명 |
 |---|---|---|---|
-| `rust-api` | `RUST_LOG` | `rust_api=debug,tower_http=debug` | 로그 레벨 필터 |
+| `rust-api` | `RUST_LOG` | `rust_api=debug,grpc_service=info,tower_http=debug` | 로그 레벨 필터 |
 | `rust-api` | `ALLOWED_ORIGINS` | *(미설정 시 로컬 기본 오리진)* | 허용할 CORS Origin 목록 (쉼표 구분) |
 | `rust-api` | `API_KEY` | *(미설정 시 비활성화)* | 쓰기 요청(`POST`/`PUT`/`DELETE`) 보호용 API 키 |
-| `rust-api` | `MAX_CONCURRENCY` | `1024` | RIF 백프레셔 / `503` Load Shedding 임계치 |
+| `rust-api` | `MAX_CONCURRENCY` | `1024` | RIF 백프레셔 / `503` Load Shedding 임계치 (`Semaphore::MAX_PERMITS` 상한 검증) |
+| `rust-api` | `MAX_IN_MEMORY_ITEMS` | `50000` | 인메모리 어댑터 최대 저장 항목 수 |
 | `grpc-service` | `GRPC_HOST` / `GRPC_PORT` | `0.0.0.0` / `50051` | gRPC 서버 바인딩 호스트 및 포트 |
 
 ### 요청 예시
@@ -153,32 +155,34 @@ curl http://localhost:8080/internal/probe
 > 타입 주도 도메인 설계(Newtype · `thiserror`), 제네릭 전염 없는 닫힌 `enum ItemRepo` 정적 디스패치, Tower 미들웨어 구성(Composition)을 코어로 두고 `grpc-service`가 `rust-api`의 도메인/스토리지 계약을 재사용합니다.
 
 ```text
-├── src/                                # [Core & REST API (`rust-api`)]
+├── src/                                # [HTTP Adapter & Memory Engine (`rust-api`)]
 │   ├── main.rs                         # 엔트리포인트: 로깅, DI 조립, Axum HTTP 서버
-│   ├── lib.rs                          # 라이브러리 모듈 외부 노출
-│   ├── config.rs                       # 환경변수 1회 로드 및 캐싱
+│   ├── lib.rs                          # 라이브러리 모듈 & `domain` 재노출
+│   ├── config.rs                       # 환경변수 1회 로드 및 범위 검증
 │   ├── telemetry.rs                    # 구조화 로깅 초기화 & SIGTERM/Ctrl+C Graceful Shutdown
 │   ├── cli.rs                          # 컨테이너 자체 TCP 헬스체크 프로브 (`--healthcheck`)
-│   ├── domain/                         # 외부 웹/DB 프레임워크 의존성 Zero
-│   │   ├── model.rs                    # Newtype(ItemTitle, ItemContent, SearchQuery), Item, ScoredItem
-│   │   ├── error.rs                    # thiserror 기반 AppError
-│   │   └── port.rs                     # ItemRepository 저장소 계약
 │   ├── store/
 │   │   ├── mod.rs                      # 닫힌 다형성 enum ItemRepo (0-cost 정적 디스패치)
-│   │   └── memory.rs                   # Arc<Item> 64-Shard RwLock + 역색인 + Okapi BM25 엔진
+│   │   └── memory.rs                   # Arc<Item> 64-Shard RwLock + 밀집 u32 BM25 Top-K + BTreeSet Keyset 페이징
 │   └── http/
 │       ├── mod.rs                      # Axum Router + Tower 미들웨어 + /internal/probe
-│       ├── handler.rs                  # HealthCheck + CRUD / BM25 검색 핸들러
+│       ├── handler.rs                  # HealthCheck + Keyset 페이징 CRUD / BM25 검색 핸들러
 │       ├── middleware.rs               # 최소 권한 CORS, 상수 시간 API Key 인증
 │       ├── probe.rs                    # Lock-free CAS LoadTracker, RAII RifGuard, 503 Load Shedding
-│       └── error.rs                    # AppError -> HTTP JSON 응답 변환
+│       └── error.rs                    # `HttpError(AppError)` Orphan-Rule-safe IntoResponse 변환
 ├── crates/
+│   ├── domain/                         # [Core Domain] 외부 웹/DB 프레임워크 의존성 Zero
+│   │   └── src/
+│   │       ├── lib.rs
+│   │       ├── model.rs                # Newtype, PageCursor/PageQuery/ItemPage, Item, ScoredItem
+│   │       ├── error.rs                # thiserror 기반 AppError
+│   │       └── port.rs                 # ItemRepository 저장소 계약
 │   └── grpc-service/                   # [gRPC Adapter] tonic HTTP/2 + Protobuf 서버
 │       ├── build.rs
 │       ├── proto/items.proto
 │       └── src/{lib.rs,main.rs}
 ├── tests/
-│   └── integration_test.rs             # REST, API Key 인증, RIF Shedding, Probe 통합 테스트
+│   └── integration_test.rs             # REST, API Key 인증, Keyset 페이징, RIF Shedding 통합 테스트
 ├── flake.nix                           # Nix Flakes 재현 가능 개발/빌드 환경 (`flake.lock` 포함)
 ├── Dockerfile                          # 멀티 스테이지 빌드 (보안 강화 + 자체 헬스체크)
 ├── k8s/                                # Deployment (RollingUpdate), Service, HPA (2~10 Pods)

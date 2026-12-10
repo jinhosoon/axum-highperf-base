@@ -161,6 +161,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "domain"
+version = "0.1.0"
+dependencies = [
+ "jiff",
+ "serde",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -863,6 +873,7 @@ name = "rust-api"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "domain",
  "http-body-util",
  "jiff",
  "serde",

@@ -3,13 +3,13 @@ pub mod memory;
 use std::sync::Arc;
 use uuid::Uuid;
 
-use crate::domain::{
+use domain::{
     error::AppError,
-    model::{CreateItem, Item, ScoredItem, SearchQuery, UpdateItem},
+    model::{CreateItem, Item, ItemPage, PageQuery, ScoredItem, SearchQuery, UpdateItem},
     port::ItemRepository,
 };
 
-pub use memory::InMemoryItemRepository;
+pub use memory::{InMemoryItemRepository, DEFAULT_MAX_IN_MEMORY_ITEMS};
 
 /// 닫힌 다형성(Closed Polymorphism) 기반 저장소 열거형
 ///
@@ -25,9 +25,19 @@ impl ItemRepo {
         Self::Memory(InMemoryItemRepository::new())
     }
 
+    pub fn in_memory_with_max_items(max_items: usize) -> Self {
+        Self::Memory(InMemoryItemRepository::with_max_items(max_items))
+    }
+
     pub async fn find_all(&self) -> Result<Vec<Arc<Item>>, AppError> {
         match self {
             Self::Memory(repo) => repo.find_all().await,
+        }
+    }
+
+    pub async fn find_page(&self, query: PageQuery) -> Result<ItemPage, AppError> {
+        match self {
+            Self::Memory(repo) => repo.find_page(query).await,
         }
     }
 

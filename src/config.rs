@@ -8,6 +8,7 @@ pub struct AppConfig {
     pub allowed_origins: Vec<String>,
     pub api_key: Option<Arc<str>>,
     pub max_concurrency: usize,
+    pub max_in_memory_items: usize,
     pub request_timeout_secs: u64,
 }
 
@@ -37,6 +38,9 @@ impl AppConfig {
 
         let max_concurrency =
             Self::parse_max_concurrency(std::env::var("MAX_CONCURRENCY").ok().as_deref());
+        let max_in_memory_items = Self::parse_max_in_memory_items(
+            std::env::var("MAX_IN_MEMORY_ITEMS").ok().as_deref(),
+        );
 
         Self {
             host,
@@ -44,19 +48,26 @@ impl AppConfig {
             allowed_origins,
             api_key,
             max_concurrency,
+            max_in_memory_items,
             request_timeout_secs: 10,
         }
     }
 
-    /// `MAX_CONCURRENCY` 문자열을 Tokio `Semaphore::MAX_PERMITS` 이내의 안전한 양수로 파싱
-    pub fn parse_max_concurrency(raw: Option<&str>) -> usize {
-        const DEFAULT_MAX_CONCURRENCY: usize = 1024;
-        const MAX_ALLOWED_CONCURRENCY: usize = tokio::sync::Semaphore::MAX_PERMITS;
-
+    fn parse_positive_usize_bounded(raw: Option<&str>, default: usize, max: usize) -> usize {
         raw.map(str::trim)
             .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&n| (1..=MAX_ALLOWED_CONCURRENCY).contains(&n))
-            .unwrap_or(DEFAULT_MAX_CONCURRENCY)
+            .filter(|&n| (1..=max).contains(&n))
+            .unwrap_or(default)
+    }
+
+    /// `MAX_CONCURRENCY` 문자열을 Tokio `Semaphore::MAX_PERMITS` 이내의 안전한 양수로 파싱
+    pub fn parse_max_concurrency(raw: Option<&str>) -> usize {
+        Self::parse_positive_usize_bounded(raw, 1024, tokio::sync::Semaphore::MAX_PERMITS)
+    }
+
+    /// `MAX_IN_MEMORY_ITEMS` 문자열을 양수(`>= 1`, 기본 `50_000`)로 파싱
+    pub fn parse_max_in_memory_items(raw: Option<&str>) -> usize {
+        Self::parse_positive_usize_bounded(raw, 50_000, usize::MAX)
     }
 
     pub fn bind_addr(&self) -> String {
@@ -82,6 +93,16 @@ mod tests {
                 &tokio::sync::Semaphore::MAX_PERMITS.to_string()
             )),
             tokio::sync::Semaphore::MAX_PERMITS
+        );
+    }
+
+    #[test]
+    fn parse_max_in_memory_items_handles_bounds() {
+        assert_eq!(AppConfig::parse_max_in_memory_items(None), 50_000);
+        assert_eq!(AppConfig::parse_max_in_memory_items(Some("0")), 50_000);
+        assert_eq!(
+            AppConfig::parse_max_in_memory_items(Some("150000")),
+            150_000
         );
     }
 }

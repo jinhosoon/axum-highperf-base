@@ -6,15 +6,16 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::domain::error::AppError;
+use crate::error::AppError;
 
-/// 인메모리 저장소 및 입력 필드 보안 제한 상수
-pub const MAX_ITEMS: usize = 50_000;
+/// 입력 필드 및 페이징/검색 보안 제한 상수
 pub const MAX_TITLE_LEN: usize = 200;
 pub const MAX_CONTENT_LEN: usize = 10_000;
 pub const MAX_QUERY_LEN: usize = 200;
 pub const DEFAULT_SEARCH_LIMIT: usize = 10;
 pub const MAX_SEARCH_LIMIT: usize = 100;
+pub const DEFAULT_PAGE_LIMIT: usize = 20;
+pub const MAX_PAGE_LIMIT: usize = 100;
 
 /// 검증된 아이템 제목 Newtype ("Parse, don't validate")
 ///
@@ -161,6 +162,77 @@ impl SearchQuery {
     }
 }
 
+/// Keyset(Cursor) 페이징 커서 (`(created_at DESC, id DESC)`)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageCursor {
+    pub created_at: Timestamp,
+    pub id: Uuid,
+}
+
+impl PageCursor {
+    pub fn encode(&self) -> String {
+        format!("{}_{}", self.created_at.as_nanosecond(), self.id.simple())
+    }
+
+    pub fn decode(raw: &str) -> Result<Self, AppError> {
+        let (ts_raw, id_raw) = raw
+            .trim()
+            .split_once('_')
+            .ok_or_else(|| AppError::BadRequest("Invalid pagination cursor".to_string()))?;
+        let nanos: i128 = ts_raw
+            .parse()
+            .map_err(|_| AppError::BadRequest("Invalid pagination cursor".to_string()))?;
+        let created_at = Timestamp::from_nanosecond(nanos)
+            .map_err(|_| AppError::BadRequest("Invalid pagination cursor".to_string()))?;
+        let id = Uuid::parse_str(id_raw)
+            .map_err(|_| AppError::BadRequest("Invalid pagination cursor".to_string()))?;
+        Ok(Self { created_at, id })
+    }
+}
+
+/// 검증된 Keyset 페이지 조회 요청 모델
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageQuery {
+    limit: usize,
+    cursor: Option<PageCursor>,
+}
+
+impl PageQuery {
+    pub fn try_new(limit: Option<usize>, raw_cursor: Option<&str>) -> Result<Self, AppError> {
+        let resolved_limit = limit.unwrap_or(DEFAULT_PAGE_LIMIT);
+        if resolved_limit == 0 || resolved_limit > MAX_PAGE_LIMIT {
+            return Err(AppError::BadRequest(format!(
+                "Page limit must be between 1 and {}",
+                MAX_PAGE_LIMIT
+            )));
+        }
+        let cursor = match raw_cursor.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(PageCursor::decode(raw)?),
+            None => None,
+        };
+        Ok(Self {
+            limit: resolved_limit,
+            cursor,
+        })
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    pub fn cursor(&self) -> Option<&PageCursor> {
+        self.cursor.as_ref()
+    }
+}
+
+/// Keyset 페이지 응답 모델
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ItemPage {
+    pub items: Vec<Arc<Item>>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+}
+
 /// 도메인 아이템 엔티티
 ///
 /// 필드가 `pub`이어도 `ItemTitle` / `ItemContent` Newtype이
@@ -270,6 +342,44 @@ mod tests {
         ));
         assert!(matches!(
             SearchQuery::try_new("rust", Some(MAX_SEARCH_LIMIT + 1)),
+            Err(AppError::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    fn page_cursor_roundtrips_and_rejects_malformed() {
+        let cursor = PageCursor {
+            created_at: Timestamp::now(),
+            id: Uuid::new_v4(),
+        };
+        let encoded = cursor.encode();
+        let decoded = PageCursor::decode(&encoded).expect("valid cursor decodes");
+        assert_eq!(decoded, cursor);
+
+        for invalid in ["", "no_underscore_uuid", "123_notauuid", "abc_def"] {
+            assert!(matches!(
+                PageCursor::decode(invalid),
+                Err(AppError::BadRequest(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn page_query_validates_limit_bounds() {
+        let default_q = PageQuery::try_new(None, None).expect("default page query");
+        assert_eq!(default_q.limit(), DEFAULT_PAGE_LIMIT);
+        assert!(default_q.cursor().is_none());
+
+        assert!(matches!(
+            PageQuery::try_new(Some(0), None),
+            Err(AppError::BadRequest(_))
+        ));
+        assert!(matches!(
+            PageQuery::try_new(Some(MAX_PAGE_LIMIT + 1), None),
+            Err(AppError::BadRequest(_))
+        ));
+        assert!(matches!(
+            PageQuery::try_new(Some(10), Some("bad-cursor")),
             Err(AppError::BadRequest(_))
         ));
     }

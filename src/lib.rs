@@ -1,6 +1,7 @@
+pub use domain;
+
 pub mod cli;
 pub mod config;
-pub mod domain;
 pub mod http;
 pub mod store;
 pub mod telemetry;

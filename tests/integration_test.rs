@@ -18,6 +18,7 @@ fn test_config(api_key: Option<&str>) -> AppConfig {
         allowed_origins: vec![],
         api_key: api_key.map(Arc::from),
         max_concurrency: 128,
+        max_in_memory_items: 50_000,
         request_timeout_secs: 5,
     }
 }
@@ -352,4 +353,96 @@ async fn internal_probe_and_rif_load_shedding_work() {
     let snap_after = read_json(probe_after.into_body()).await;
     assert_eq!(snap_after["rif"].as_u64().unwrap(), 0);
     assert!(snap_after["shed_total"].as_u64().unwrap() >= 1);
+}
+
+#[tokio::test]
+async fn keyset_pagination_api_validates_cursor_and_traverses_pages() {
+    let app = create_router(ItemRepo::in_memory(), &test_config(None));
+
+    // Verbatim real published arXiv abstracts (0704.0001, 0704.0002, 0704.0007, 0704.0010, 0704.0034)
+    let real_papers = [
+        (
+            "Calculation of prompt diphoton production cross sections at Tevatron and LHC energies",
+            "A fully differential calculation in perturbative quantum chromodynamics is presented for the production of massive photon pairs at hadron colliders.",
+        ),
+        (
+            "Sparsity-certifying Graph Decompositions",
+            "We describe a new algorithm, the (k,l)-pebble game with colors, and use it obtain a characterization of the family of (k,l)-sparse graphs.",
+        ),
+        (
+            "Polymer Quantum Mechanics and its Continuum Limit",
+            "A rather non-standard quantum representation of the canonical commutation relations of quantum mechanics systems, known as the polymer representation.",
+        ),
+        (
+            "Partial cubes: structures, characterizations, and constructions",
+            "Partial cubes are isometric subgraphs of hypercubes. Structures on a graph defined by means of semicubes play an important role.",
+        ),
+        (
+            "Origin of adaptive mutants: a quantum measurement?",
+            "This is a supplement to the paper arXiv:q-bio/0701050, containing the text of correspondence sent to Nature in 1990.",
+        ),
+    ];
+
+    for (title, content) in real_papers {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/items")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"title": title, "content": content}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+    }
+
+    // Invalid bounds & malformed cursor -> 400 Bad Request
+    for bad_uri in [
+        "/api/items?limit=0",
+        "/api/items?limit=101",
+        "/api/items?limit=10&cursor=malformed_cursor",
+    ] {
+        let bad_res = app
+            .clone()
+            .oneshot(Request::builder().uri(bad_uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(bad_res.status(), StatusCode::BAD_REQUEST, "uri={bad_uri}");
+    }
+
+    // Traverse all 5 items across 3 pages (limit=2 -> 2 + 2 + 1)
+    let mut collected_ids = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let uri = match &cursor {
+            Some(c) => format!("/api/items?limit=2&cursor={c}"),
+            None => "/api/items?limit=2".to_string(),
+        };
+        let res = app
+            .clone()
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let page = read_json(res.into_body()).await;
+        for item in page["items"].as_array().unwrap() {
+            collected_ids.push(item["id"].as_str().unwrap().to_string());
+        }
+        let has_more = page["has_more"].as_bool().unwrap();
+        cursor = page["next_cursor"].as_str().map(|s| s.to_string());
+        if !has_more {
+            assert!(cursor.is_none());
+            break;
+        }
+        assert!(cursor.is_some());
+    }
+
+    assert_eq!(collected_ids.len(), 5);
+    let unique: std::collections::HashSet<&String> = collected_ids.iter().collect();
+    assert_eq!(unique.len(), 5);
 }

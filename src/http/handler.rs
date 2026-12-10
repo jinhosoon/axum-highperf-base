@@ -9,10 +9,8 @@ use jiff::Timestamp;
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::domain::{
-    error::AppError,
-    model::{CreateItem, Item, ScoredItem, SearchQuery, UpdateItem},
-};
+use crate::domain::model::{CreateItem, Item, ItemPage, PageQuery, ScoredItem, SearchQuery, UpdateItem};
+use crate::http::error::HttpError;
 use crate::store::ItemRepo;
 
 /// 검색 쿼리 파라미터 DTO (`GET /api/items/search?q=...&limit=...`)
@@ -20,6 +18,13 @@ use crate::store::ItemRepo;
 pub struct SearchParams {
     pub q: String,
     pub limit: Option<usize>,
+}
+
+/// Keyset(Cursor) 페이징 파라미터 DTO (`GET /api/items?limit=20&cursor=...`)
+#[derive(Debug, Deserialize)]
+pub struct ListParams {
+    pub limit: Option<usize>,
+    pub cursor: Option<String>,
 }
 
 // ─── Health Check ────────────────────────────────────────────
@@ -34,17 +39,21 @@ pub async fn health_check() -> Json<serde_json::Value> {
 
 // ─── CRUD & Search Handlers (`enum ItemRepo` 닫힌 다형성) ────
 
-/// 전체 아이템 조회
-pub async fn list_items(State(repo): State<ItemRepo>) -> Result<Json<Vec<Arc<Item>>>, AppError> {
-    let items = repo.find_all().await?;
-    Ok(Json(items))
+/// Keyset(Cursor) 페이징 아이템 조회 (`(created_at DESC, id DESC)`)
+pub async fn list_items(
+    State(repo): State<ItemRepo>,
+    Query(params): Query<ListParams>,
+) -> Result<Json<ItemPage>, HttpError> {
+    let query = PageQuery::try_new(params.limit, params.cursor.as_deref())?;
+    let page = repo.find_page(query).await?;
+    Ok(Json(page))
 }
 
 /// 역색인 + Okapi BM25 랭킹 검색
 pub async fn search_items(
     State(repo): State<ItemRepo>,
     Query(params): Query<SearchParams>,
-) -> Result<Json<Vec<ScoredItem>>, AppError> {
+) -> Result<Json<Vec<ScoredItem>>, HttpError> {
     let query = SearchQuery::try_new(&params.q, params.limit)?;
     let results = repo.search(query).await?;
     Ok(Json(results))
@@ -54,18 +63,18 @@ pub async fn search_items(
 pub async fn get_item(
     State(repo): State<ItemRepo>,
     Path(id): Path<Uuid>,
-) -> Result<Json<Arc<Item>>, AppError> {
+) -> Result<Json<Arc<Item>>, HttpError> {
     repo.find_by_id(id)
         .await?
         .map(Json)
-        .ok_or_else(|| AppError::NotFound(format!("Item with id '{}' not found", id)))
+        .ok_or_else(|| crate::domain::error::AppError::NotFound(format!("Item with id '{}' not found", id)).into())
 }
 
 /// 아이템 생성
 pub async fn create_item(
     State(repo): State<ItemRepo>,
     Json(input): Json<CreateItem>,
-) -> Result<(StatusCode, Json<Arc<Item>>), AppError> {
+) -> Result<(StatusCode, Json<Arc<Item>>), HttpError> {
     let item = repo.create(input).await?;
     tracing::info!(id = %item.id, "Item created");
     Ok((StatusCode::CREATED, Json(item)))
@@ -76,7 +85,7 @@ pub async fn update_item(
     State(repo): State<ItemRepo>,
     Path(id): Path<Uuid>,
     Json(input): Json<UpdateItem>,
-) -> Result<Json<Arc<Item>>, AppError> {
+) -> Result<Json<Arc<Item>>, HttpError> {
     let item = repo.update(id, input).await?;
     tracing::info!(id = %id, "Item updated");
     Ok(Json(item))
@@ -86,7 +95,7 @@ pub async fn update_item(
 pub async fn delete_item(
     State(repo): State<ItemRepo>,
     Path(id): Path<Uuid>,
-) -> Result<StatusCode, AppError> {
+) -> Result<StatusCode, HttpError> {
     repo.delete(id).await?;
     tracing::info!(id = %id, "Item deleted");
     Ok(StatusCode::NO_CONTENT)
