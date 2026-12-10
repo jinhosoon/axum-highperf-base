@@ -1,5 +1,6 @@
 pub mod memory;
 
+use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::domain::{
@@ -24,25 +25,25 @@ impl ItemRepo {
         Self::Memory(InMemoryItemRepository::new())
     }
 
-    pub async fn find_all(&self) -> Result<Vec<Item>, AppError> {
+    pub async fn find_all(&self) -> Result<Vec<Arc<Item>>, AppError> {
         match self {
             Self::Memory(repo) => repo.find_all().await,
         }
     }
 
-    pub async fn find_by_id(&self, id: Uuid) -> Result<Option<Item>, AppError> {
+    pub async fn find_by_id(&self, id: Uuid) -> Result<Option<Arc<Item>>, AppError> {
         match self {
             Self::Memory(repo) => repo.find_by_id(id).await,
         }
     }
 
-    pub async fn create(&self, input: CreateItem) -> Result<Item, AppError> {
+    pub async fn create(&self, input: CreateItem) -> Result<Arc<Item>, AppError> {
         match self {
             Self::Memory(repo) => repo.create(input).await,
         }
     }
 
-    pub async fn update(&self, id: Uuid, input: UpdateItem) -> Result<Item, AppError> {
+    pub async fn update(&self, id: Uuid, input: UpdateItem) -> Result<Arc<Item>, AppError> {
         match self {
             Self::Memory(repo) => repo.update(id, input).await,
         }

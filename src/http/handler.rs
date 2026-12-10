@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -33,7 +35,7 @@ pub async fn health_check() -> Json<serde_json::Value> {
 // ─── CRUD & Search Handlers (`enum ItemRepo` 닫힌 다형성) ────
 
 /// 전체 아이템 조회
-pub async fn list_items(State(repo): State<ItemRepo>) -> Result<Json<Vec<Item>>, AppError> {
+pub async fn list_items(State(repo): State<ItemRepo>) -> Result<Json<Vec<Arc<Item>>>, AppError> {
     let items = repo.find_all().await?;
     Ok(Json(items))
 }
@@ -52,7 +54,7 @@ pub async fn search_items(
 pub async fn get_item(
     State(repo): State<ItemRepo>,
     Path(id): Path<Uuid>,
-) -> Result<Json<Item>, AppError> {
+) -> Result<Json<Arc<Item>>, AppError> {
     repo.find_by_id(id)
         .await?
         .map(Json)
@@ -63,7 +65,7 @@ pub async fn get_item(
 pub async fn create_item(
     State(repo): State<ItemRepo>,
     Json(input): Json<CreateItem>,
-) -> Result<(StatusCode, Json<Item>), AppError> {
+) -> Result<(StatusCode, Json<Arc<Item>>), AppError> {
     let item = repo.create(input).await?;
     tracing::info!(id = %item.id, "Item created");
     Ok((StatusCode::CREATED, Json(item)))
@@ -74,7 +76,7 @@ pub async fn update_item(
     State(repo): State<ItemRepo>,
     Path(id): Path<Uuid>,
     Json(input): Json<UpdateItem>,
-) -> Result<Json<Item>, AppError> {
+) -> Result<Json<Arc<Item>>, AppError> {
     let item = repo.update(id, input).await?;
     tracing::info!(id = %id, "Item updated");
     Ok(Json(item))

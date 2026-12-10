@@ -1,6 +1,6 @@
-# axum-highperf-base (Rust API & In-Memory BM25 Search Engine)
+# axum-highperf-base (Rust REST · gRPC & In-Memory BM25 Search Engine)
 
-> Axum 0.8 기반 고성능 비동기 백엔드 + 64-Shard `RwLock` + 인메모리 역색인(Okapi BM25) 검색 엔진 + Nix Flake + Argo CD GitOps 파이프라인
+> Axum 0.8 기반 고성능 비동기 백엔드 + `Arc<Item>` 64-Shard `RwLock` + 인메모리 역색인(Okapi BM25) + CAS RIF 백프레셔 + `tonic` gRPC 스트리밍 + Nix Flake + Argo CD GitOps 파이프라인
 
 ![Rust](https://img.shields.io/badge/Rust-000000?style=for-the-badge&logo=rust&logoColor=white)
 ![Axum](https://img.shields.io/badge/Axum-0.8-orange?style=for-the-badge)
@@ -12,35 +12,37 @@
 ## 아키텍처
 
 ```text
-Developer → GitHub → GitHub Actions (RustSec 감사 + cargo test) → GHCR (이미지 빌드)
-                                                                     ↓
-                                                              k8s/ 매니페스트 태그 업데이트
-                                                                     ↓
-                                                              Argo CD (변경 감지 → Auto-Sync)
-                                                                     ↓
-                                                              Kubernetes Cluster (HPA + metrics-server)
+Client (REST HTTP/1.1) ──▶ rust-api (Axum REST + Arc<Item> 64-Shard + Okapi BM25 + RIF Backpressure)
+Client (gRPC HTTP/2)   ──▶ grpc-service (tonic + Protobuf Unary CRUD & SearchItemsStream)
+
+CI/CD: Developer → GitHub → GitHub Actions (RustSec + cargo test --workspace) → GHCR → k8s/ → Argo CD → Kubernetes HPA
 ```
+
+## 워크스페이스 서비스 구성
+
+| 크레이트 / 바이너리 | 역할 | 프로토콜 / 포트 |
+|---|---|---|
+| `rust-api` (`src/`) | 코어 도메인, `Arc<Item>` 64-Shard `RwLock` + Okapi BM25, REST API, Lock-free CAS RIF Backpressure & `/internal/probe` | HTTP/1.1 (`PORT=8080`) |
+| `grpc-service` (`crates/grpc-service/`) | `ItemRepo` 재사용 `tonic` 0.14 gRPC 서버 (`Create/Get/Delete`, `SearchItemsStream`), accepted 소켓 `TCP_NODELAY` 적용 | HTTP/2 gRPC (`GRPC_PORT=50051`) |
 
 ## 기술 스택
 
 | 영역 | 기술 |
 |---|---|
-| **백엔드 / 타입 설계** | Rust, Axum 0.8, Tokio, `thiserror`, Newtype (`ItemTitle`, `ItemContent`, `SearchQuery`), 닫힌 `enum ItemRepo` 다형성 |
-| **검색 / 동시성 엔진** | 외부 검색 크레이트 없는 **인메모리 역색인(Inverted Index) + Okapi BM25** ($k_1=1.2, b=0.75$, 제목 가중치 2x), **64-Shard `RwLock`** |
+| **백엔드 / 타입 설계** | Rust, Axum 0.8, Tokio, `thiserror`, Newtype (`ItemTitle`, `ItemContent`, `SearchQuery`), 닫힌 `enum ItemRepo` 정적 다형성 |
+| **검색 / 동시성 엔진** | 외부 검색 크레이트 없는 **인메모리 역색인(Inverted Index) + Okapi BM25** ($k_1=1.2, b=0.75$, 제목 가중치 2x), **`Arc<Item>` 64-Shard `RwLock`** |
+| **과부하 보호** | Lock-free CAS `LoadTracker` (Future 취소 안전 RAII `RifGuard`), Fail-Fast `503` Load Shedding, `GET /internal/probe` |
+| **gRPC / 스트리밍** | `tonic` 0.14 + `prost` 0.14 (`proto/items.proto`), Unary CRUD & BM25 `SearchItemsStream`, accepted 소켓 `TCP_NODELAY` |
 | **미들웨어** | Tower (`ConcurrencyLimit`, `Timeout`, `Compression`, `CORS`, `Trace`) |
 | **재현 가능 빌드** | Nix Flakes (`flake.nix` — `devShells.default`, `packages.default`) |
-| **컨테이너** | Docker 멀티 스테이지 빌드 (`debian:bookworm-slim`, non-root, 2.0 MB 릴리스 바이너리) |
+| **컨테이너** | Docker 멀티 스테이지 빌드 (`debian:bookworm-slim`, non-root, `rust-api` 릴리스 바이너리) |
 | **오케스트레이션 / GitOps** | Kubernetes (`Deployment`, `Service`, `HPA`), GitHub Actions → GHCR → Argo CD |
 
 ---
 
-## 실측 벤치마크 결과 (Before vs After)
+## 실측 벤치마크 결과 (`rust-api` 기준, Before vs After)
 
-외부 부하 테스트 도구 없이 단일 명령어로 100% 재현 가능한 내장 벤치마크 스위트([`examples/bench.rs`](examples/bench.rs))를 Arch Linux (`release` 프로파일: `opt-level = 3`, `lto = true`, `codegen-units = 1`, `strip = true`)에서 실측한 결과입니다.
-
-```bash
-cargo run --release --example bench
-```
+Arch Linux 환경에서 `release` 프로파일(`opt-level = 3`, `lto = true`, `codegen-units = 1`, `strip = true`)로 `rust-api` 코어를 실측한 결과입니다.
 
 | 벤치마크 항목 | Baseline (Before) | Optimized (After) | 개선 배수 / 지표 |
 |---|---|---|---|
@@ -58,27 +60,29 @@ cargo run --release --example bench
 
 ## 빠른 시작
 
-### 로컬 실행 (Cargo)
+### 로컬 실행 (Cargo Workspace)
+
+> **사전 요구사항**: `crates/grpc-service` 빌드에 `protoc`(`protobuf-compiler` / `protobuf`) 실행 파일이 필요합니다. 별도로 설치하거나 아래 `nix develop` 셸에 진입하면 바로 빌드·테스트할 수 있습니다.
 
 ```bash
-# 테스트 및 Lint 검증
-cargo test
-cargo clippy --all-targets -- -D warnings
+# 전체 워크스페이스 테스트 및 Lint 검증
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
 
-# 릴리스 모드 실행 (http://localhost:8080)
-cargo run --release
+# 1) REST API 백엔드 실행 (http://0.0.0.0:8080)
+cargo run --release -p rust-api
 
-# 벤치마크 재현 실행
-cargo run --release --example bench
+# 2) gRPC 서버 실행 (0.0.0.0:50051)
+cargo run --release -p grpc-service
 ```
 
 ### Nix Flakes 재현 가능 빌드/개발 환경
 
 ```bash
-# Rust 툴체인(rustc, cargo, clippy, rustfmt, rust-analyzer)이 포함된 개발 셸 진입
+# Rust 툴체인 + protoc가 포함된 개발 셸 진입
 nix develop
 
-# Cargo.lock 기반 100% 재현 가능한 릴리스 바이너리 빌드
+# Cargo.lock 기반 100% 재현 가능한 rust-api 릴리스 바이너리 빌드
 nix build
 ./result/bin/rust-api
 ```
@@ -94,9 +98,12 @@ docker run -p 8080:8080 rust-api
 
 ## API 레퍼런스
 
+### `rust-api` HTTP REST 엔드포인트
+
 | Method | Endpoint | 설명 | 인증 (`API_KEY` 설정 시) |
 |---|---|---|---|
 | `GET` | `/health` | 헬스체크 (Liveness/Readiness Probe) | 불필요 |
+| `GET` | `/internal/probe` | 현재 인플라이트 부하 스냅샷 (`rif`, `max_rif`, `latency_ema_us`, `completed_total`, `shed_total`) | 불필요 |
 | `GET` | `/api/items` | 전체 아이템 조회 | 불필요 |
 | `GET` | `/api/items/search?q=<keyword>&limit=<n>` | **역색인 + Okapi BM25 랭킹 검색** (`limit`: 1~100, 기본 10) | 불필요 |
 | `GET` | `/api/items/{id}` | 단일 아이템 조회 | 불필요 |
@@ -104,13 +111,22 @@ docker run -p 8080:8080 rust-api
 | `PUT` | `/api/items/{id}` | 아이템 부분 수정 (역색인 갱신) | `x-api-key` 또는 `Bearer` 토큰 |
 | `DELETE` | `/api/items/{id}` | 아이템 삭제 (역색인 정리) | `x-api-key` 또는 `Bearer` 토큰 |
 
+### `grpc-service` RPC (`items.v1.ItemService`)
+
+- `CreateItem (CreateItemRequest) returns (ItemReply)`
+- `GetItem (GetItemRequest) returns (ItemReply)`
+- `DeleteItem (DeleteItemRequest) returns (DeleteItemReply)`
+- `SearchItemsStream (SearchItemsRequest) returns (stream ScoredItemReply)`
+
 ### 환경변수 설정
 
-| 환경변수 | 기본값 | 설명 |
-|---|---|---|
-| `RUST_LOG` | `rust_api=debug,tower_http=debug` | 로그 레벨 필터 |
-| `ALLOWED_ORIGINS` | `http://localhost:3000,http://localhost:8080` | 허용할 CORS Origin 목록 (쉼표 구분) |
-| `API_KEY` | *(미설정 시 비활성화)* | 쓰기 요청(`POST`/`PUT`/`DELETE`) 보호용 API 키 |
+| 서비스 | 환경변수 | 기본값 | 설명 |
+|---|---|---|---|
+| `rust-api` | `RUST_LOG` | `rust_api=debug,tower_http=debug` | 로그 레벨 필터 |
+| `rust-api` | `ALLOWED_ORIGINS` | *(미설정 시 로컬 기본 오리진)* | 허용할 CORS Origin 목록 (쉼표 구분) |
+| `rust-api` | `API_KEY` | *(미설정 시 비활성화)* | 쓰기 요청(`POST`/`PUT`/`DELETE`) 보호용 API 키 |
+| `rust-api` | `MAX_CONCURRENCY` | `1024` | RIF 백프레셔 / `503` Load Shedding 임계치 |
+| `grpc-service` | `GRPC_HOST` / `GRPC_PORT` | `0.0.0.0` / `50051` | gRPC 서버 바인딩 호스트 및 포트 |
 
 ### 요청 예시
 
@@ -125,45 +141,50 @@ curl -X POST http://localhost:8080/api/items \
 
 # BM25 관련도 순위 검색
 curl "http://localhost:8080/api/items/search?q=rust+bm25&limit=5"
+
+# 노드 부하 프로브 스냅샷
+curl http://localhost:8080/internal/probe
 ```
 
 ---
 
-## 프로젝트 구조 (Idiomatic Rust 모듈형 아키텍처)
+## 프로젝트 구조 (Cargo Workspace 아키텍처)
 
-> 타입 주도 도메인 설계(Newtype · `thiserror`), 제네릭 전염 없는 닫힌 `enum ItemRepo` 정적 디스패치, Tower 미들웨어 구성(Composition)을 기능 단위의 납작한(Flat) 모듈 구조로 배치했습니다.
+> 타입 주도 도메인 설계(Newtype · `thiserror`), 제네릭 전염 없는 닫힌 `enum ItemRepo` 정적 디스패치, Tower 미들웨어 구성(Composition)을 코어로 두고 `grpc-service`가 `rust-api`의 도메인/스토리지 계약을 재사용합니다.
 
 ```text
-├── src/
-│   ├── main.rs                         # [Binary] 엔트리포인트 (~30줄): 로깅, DI 조립, 서버 실행
-│   ├── lib.rs                          # [Library] 모듈 외부 노출 (통합 테스트 및 벤치마크 재사용)
+├── src/                                # [Core & REST API (`rust-api`)]
+│   ├── main.rs                         # 엔트리포인트: 로깅, DI 조립, Axum HTTP 서버
+│   ├── lib.rs                          # 라이브러리 모듈 외부 노출
 │   ├── config.rs                       # 환경변수 1회 로드 및 캐싱
 │   ├── telemetry.rs                    # 구조화 로깅 초기화 & SIGTERM/Ctrl+C Graceful Shutdown
 │   ├── cli.rs                          # 컨테이너 자체 TCP 헬스체크 프로브 (`--healthcheck`)
-│   ├── domain/                         # [Core] 외부 웹/DB 프레임워크 의존성 Zero
+│   ├── domain/                         # 외부 웹/DB 프레임워크 의존성 Zero
 │   │   ├── model.rs                    # Newtype(ItemTitle, ItemContent, SearchQuery), Item, ScoredItem
-│   │   ├── error.rs                    # thiserror 기반 AppError (std::error::Error + Display)
+│   │   ├── error.rs                    # thiserror 기반 AppError
 │   │   └── port.rs                     # ItemRepository 저장소 계약
-│   ├── store/                          # [Storage & Search]
-│   │   ├── mod.rs                      # 닫힌 다형성 enum ItemRepo (제네릭 전염 제거, 0-cost)
-│   │   └── memory.rs                   # 64-Shard RwLock + 역색인 + Okapi BM25 랭킹 엔진
-│   └── http/                           # [HTTP & Middleware]
-│       ├── mod.rs                      # Axum Router 조립 + Tower 고성능 미들웨어 스택
-│       ├── handler.rs                  # HealthCheck + CRUD / BM25 검색 핸들러 (`ItemRepo` 직접 주입)
+│   ├── store/
+│   │   ├── mod.rs                      # 닫힌 다형성 enum ItemRepo (0-cost 정적 디스패치)
+│   │   └── memory.rs                   # Arc<Item> 64-Shard RwLock + 역색인 + Okapi BM25 엔진
+│   └── http/
+│       ├── mod.rs                      # Axum Router + Tower 미들웨어 + /internal/probe
+│       ├── handler.rs                  # HealthCheck + CRUD / BM25 검색 핸들러
 │       ├── middleware.rs               # 최소 권한 CORS, 상수 시간 API Key 인증
-│       └── error.rs                    # AppError -> HTTP JSON 응답 변환 (`IntoResponse`)
-├── examples/
-│   └── bench.rs                        # 재현 가능한 검색/동시성/HTTP E2E 벤치마크 스위트
+│       ├── probe.rs                    # Lock-free CAS LoadTracker, RAII RifGuard, 503 Load Shedding
+│       └── error.rs                    # AppError -> HTTP JSON 응답 변환
+├── crates/
+│   └── grpc-service/                   # [gRPC Adapter] tonic HTTP/2 + Protobuf 서버
+│       ├── build.rs
+│       ├── proto/items.proto
+│       └── src/{lib.rs,main.rs}
 ├── tests/
-│   └── integration_test.rs             # 헬스체크, 상수 시간 API Key 인증, CRUD & BM25 E2E 테스트
+│   └── integration_test.rs             # REST, API Key 인증, RIF Shedding, Probe 통합 테스트
 ├── flake.nix                           # Nix Flakes 재현 가능 개발/빌드 환경 (`flake.lock` 포함)
 ├── Dockerfile                          # 멀티 스테이지 빌드 (보안 강화 + 자체 헬스체크)
 ├── k8s/                                # Deployment (RollingUpdate), Service, HPA (2~10 Pods)
-├── docs/
-│   ├── images/                         # 벤치마크, Argo CD GitOps, HPA 오토스케일링 실측 캡처
-│   └── career-ops-asteromorph.md       # 아스테로모프 타겟 career-ops 산출물 & STAR+R 면접 팩
+├── docs/images/                        # 벤치마크, Argo CD GitOps, HPA 오토스케일링 실측 캡처
 └── .github/workflows/
-    └── ci-cd.yaml                      # CI/CD 파이프라인 (RustSec 보안 감사 포함)
+    └── ci-cd.yaml                      # CI/CD 파이프라인 (RustSec 감사 + Workspace 테스트)
 ```
 
 ## 보안 설계
@@ -172,7 +193,7 @@ curl "http://localhost:8080/api/items/search?q=rust+bm25&limit=5"
   - 최소 권한 CORS 정책 (`ALLOWED_ORIGINS` 기반 Origin 제한 및 명시적 메서드/헤더 허용)
   - 상수 시간 비교(`constant_time_eq`)를 적용한 API Key 인증 미들웨어로 타이밍 공격 완화
   - Newtype(`ItemTitle`, `ItemContent`, `SearchQuery`)으로 잘못된 입력 상태를 컴파일 타임에 차단
-  - 요청 본문 크기 제한 (`64 KiB`), 필드 길이 제한 및 Lock-free CAS 기반 최대 저장 개수(`50,000`개) 제한으로 메모리 고갈(DoS) 방어
+  - 요청 본문 크기 제한 (`64 KiB`), 필드 길이 제한, 최대 저장 개수(`50,000`개) 제한 및 Lock-free CAS `503` Load Shedding으로 메모리 고갈/큐 포화 방어
 - **컨테이너 & Kubernetes 보안 (Pod Security Standards — Restricted)**:
   - Non-root 유저(`UID/GID 10001`), `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, `automountServiceAccountToken: false`
   - `curl`/`wget` 없는 자체 바이너리 헬스체크(`rust-api --healthcheck`)
@@ -230,5 +251,5 @@ curl "http://localhost:8080/api/items/search?q=rust+bm25&limit=5"
 
 이 프로젝트는 **Antigravity (AI Coding Agent)** 및 **MCP 생태계**(`Notion`, `GitHub`, `Context7`, `Sequential Thinking`, `Graphify`)와 페어 프로그래밍 형태로 설계·검증되었습니다.
 
-- **역할 분담 (Human-in-the-Loop)**: 아키텍처 의사결정(헥사고날 → Idiomatic Rust `enum` 다형성·Newtype 전환), 성능 병목 가설 수립(역색인+BM25, 64-Shard `RwLock`), 실측 벤치마크 및 Kubernetes/Argo CD 트러블슈팅(`RUSTSEC-2026-0543` `jiff` 전환, HPA vs Argo CD `selfHeal` 충돌 해결)의 최종 판단과 검증은 개발자가 직접 주도했습니다.
-- **재현성과 검증 원칙**: AI와 함께 작성한 모든 코드는 `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo run --release --example bench`, `nix build`, `fortio` 인클러스터 부하 테스트를 통해 실제 실행 결과로 검증했습니다.
+- **역할 분담 (Human-in-the-Loop)**: 아키텍처 의사결정(헥사고날 → Idiomatic Rust `enum` 다형성·Newtype 전환), 성능 병목 가설 수립(역색인+BM25, `Arc<Item>` 64-Shard `RwLock`, CAS RIF 백프레셔), 실측 검증 및 Kubernetes/Argo CD 트러블슈팅(`RUSTSEC-2026-0543` `jiff` 전환, HPA vs Argo CD `selfHeal` 충돌 해결)의 최종 판단과 검증은 개발자가 직접 주도했습니다.
+- **재현성과 검증 원칙**: 모든 변경 코드는 `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `nix build`, `fortio` 인클러스터 부하 테스트를 통해 실제 실행 결과로 검증했습니다.

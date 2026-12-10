@@ -26,3 +26,7 @@ graphify-out/
 # Nix build symlink
 result
 result-*
+
+# Personal local notes & benchmark archive (keep locally, untrack from git)
+docs/career-ops-asteromorph.md
+local-labs/

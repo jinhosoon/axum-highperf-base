@@ -35,17 +35,53 @@ impl AppConfig {
             .filter(|k| !k.is_empty())
             .map(Arc::from);
 
+        let max_concurrency =
+            Self::parse_max_concurrency(std::env::var("MAX_CONCURRENCY").ok().as_deref());
+
         Self {
             host,
             port,
             allowed_origins,
             api_key,
-            max_concurrency: 1024,
+            max_concurrency,
             request_timeout_secs: 10,
         }
     }
 
+    /// `MAX_CONCURRENCY` 문자열을 Tokio `Semaphore::MAX_PERMITS` 이내의 안전한 양수로 파싱
+    pub fn parse_max_concurrency(raw: Option<&str>) -> usize {
+        const DEFAULT_MAX_CONCURRENCY: usize = 1024;
+        const MAX_ALLOWED_CONCURRENCY: usize = tokio::sync::Semaphore::MAX_PERMITS;
+
+        raw.map(str::trim)
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| (1..=MAX_ALLOWED_CONCURRENCY).contains(&n))
+            .unwrap_or(DEFAULT_MAX_CONCURRENCY)
+    }
+
     pub fn bind_addr(&self) -> String {
         format!("{}:{}", self.host, self.port)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_max_concurrency_handles_bounds() {
+        assert_eq!(AppConfig::parse_max_concurrency(None), 1024);
+        assert_eq!(AppConfig::parse_max_concurrency(Some("0")), 1024);
+        assert_eq!(
+            AppConfig::parse_max_concurrency(Some(&usize::MAX.to_string())),
+            1024
+        );
+        assert_eq!(AppConfig::parse_max_concurrency(Some("512")), 512);
+        assert_eq!(
+            AppConfig::parse_max_concurrency(Some(
+                &tokio::sync::Semaphore::MAX_PERMITS.to_string()
+            )),
+            tokio::sync::Semaphore::MAX_PERMITS
+        );
     }
 }
