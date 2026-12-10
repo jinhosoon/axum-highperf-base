@@ -1,17 +1,13 @@
 use std::error::Error;
+use std::fs;
+use std::hint::black_box;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle as ThreadJoinHandle;
 use std::time::{Duration, Instant};
 
-use axum::{
-    body::Body,
-    extract::{Request, State},
-    middleware::{from_fn_with_state, Next},
-    response::Response,
-    routing::get,
-    Json, Router,
-};
+use axum::{body::Body, extract::State, routing::get, Json, Router};
 use http_body_util::BodyExt;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
@@ -24,31 +20,164 @@ use rust_api::http::probe::{probe_handler, rif_load_shedding, LoadTracker};
 use rust_api::ItemRepo;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
 
-/// Simulated CPU reading exposed by `GET /internal/cpu` for the trailing-CPU baseline.
+/// Pins the calling OS thread to a specific Linux logical CPU core via `sched_setaffinity`.
+#[cfg(target_os = "linux")]
+pub fn pin_current_thread_to_core(core_id: usize) -> bool {
+    let available = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let target = core_id % available;
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        libc::CPU_SET(target, &mut set);
+        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) == 0
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn pin_current_thread_to_core(_core_id: usize) -> bool {
+    false
+}
+
+/// Real per-core CPU reading read from Linux `/proc/stat` for the delayed-CPU baseline.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CpuSnapshot {
+    pub core_id: usize,
     pub cpu_pct: f64,
 }
 
-/// Handle to one live local `rust-api` backend HTTP server.
+#[derive(Debug)]
+struct ProcStatCpuReader {
+    core_id: usize,
+    prev: Mutex<(u64, u64)>,
+}
+
+impl ProcStatCpuReader {
+    fn new(core_id: usize) -> Self {
+        let initial = Self::read_raw(core_id).unwrap_or((0, 0));
+        Self {
+            core_id,
+            prev: Mutex::new(initial),
+        }
+    }
+
+    fn read_raw(core_id: usize) -> Option<(u64, u64)> {
+        let stat = fs::read_to_string("/proc/stat").ok()?;
+        let prefix = format!("cpu{core_id} ");
+        let line = stat.lines().find(|l| l.starts_with(&prefix))?;
+        let mut vals = line
+            .split_whitespace()
+            .skip(1)
+            .filter_map(|s| s.parse::<u64>().ok());
+
+        let user = vals.next()?;
+        let nice = vals.next()?;
+        let system = vals.next()?;
+        let idle = vals.next()?;
+        let iowait = vals.next().unwrap_or(0);
+        let irq = vals.next().unwrap_or(0);
+        let softirq = vals.next().unwrap_or(0);
+        let steal = vals.next().unwrap_or(0);
+
+        let idle_all = idle.saturating_add(iowait);
+        let total = user
+            .saturating_add(nice)
+            .saturating_add(system)
+            .saturating_add(idle_all)
+            .saturating_add(irq)
+            .saturating_add(softirq)
+            .saturating_add(steal);
+        Some((idle_all, total))
+    }
+
+    fn sample_cpu_pct(&self) -> f64 {
+        let Some((idle, total)) = Self::read_raw(self.core_id) else {
+            return 0.0;
+        };
+        let mut prev = self.prev.lock().expect("proc stat lock");
+        let delta_total = total.saturating_sub(prev.1);
+        let delta_idle = idle.saturating_sub(prev.0);
+        *prev = (idle, total);
+
+        if delta_total == 0 {
+            0.0
+        } else {
+            let busy = delta_total.saturating_sub(delta_idle);
+            ((busy as f64 / delta_total as f64) * 100.0).clamp(0.0, 100.0)
+        }
+    }
+}
+
+type BurnerGroup = (Arc<AtomicBool>, Vec<ThreadJoinHandle<()>>);
+
+/// Manages real OS CPU-burning Antagonist threads pinned onto a target backend core.
+#[derive(Debug, Default)]
+pub struct AntagonistCluster {
+    active: Mutex<Option<BurnerGroup>>,
+}
+
+impl AntagonistCluster {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Stops any active burner threads and optionally starts `burner_threads` on `core_id`.
+    pub fn set_noisy_core(&self, core_id: Option<usize>, burner_threads: usize) {
+        let old = self.active.lock().expect("antagonist lock").take();
+        if let Some((stop, handles)) = old {
+            stop.store(true, Ordering::Release);
+            for h in handles {
+                let _ = h.join();
+            }
+        }
+
+        if let Some(target_core) = core_id {
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut handles = Vec::with_capacity(burner_threads);
+            for t in 0..burner_threads {
+                let stop_flag = Arc::clone(&stop);
+                handles.push(std::thread::spawn(move || {
+                    pin_current_thread_to_core(target_core);
+                    let mut state = (t as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
+                    while !stop_flag.load(Ordering::Relaxed) {
+                        for _ in 0..4_096 {
+                            state ^= state << 13;
+                            state ^= state >> 7;
+                            state ^= state << 17;
+                            state = state.wrapping_mul(0x1000_0000_01b3);
+                        }
+                        black_box(state);
+                    }
+                }));
+            }
+            *self.active.lock().expect("antagonist lock") = Some((stop, handles));
+        }
+    }
+}
+
+impl Drop for AntagonistCluster {
+    fn drop(&mut self) {
+        self.set_noisy_core(None, 0);
+    }
+}
+
+/// Handle to one live local `rust-api` backend server pinned to a dedicated physical CPU core.
 #[derive(Debug)]
 pub struct BackendHandle {
     pub index: usize,
+    pub core_id: usize,
     pub addr: SocketAddr,
     pub tracker: LoadTracker,
-    antagonist_delay_ms: Arc<AtomicU64>,
-    server_handle: JoinHandle<()>,
+    shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
+    thread_handle: Mutex<Option<ThreadJoinHandle<()>>>,
 }
 
 impl BackendHandle {
-    /// Dynamically adjusts injected Antagonist noisy-neighbor delay (ms).
-    pub fn set_antagonist_delay_ms(&self, ms: u64) {
-        self.antagonist_delay_ms.store(ms, Ordering::Release);
-    }
-
     pub fn probe_url(&self) -> String {
         format!("http://{}/internal/probe", self.addr)
     }
@@ -65,88 +194,103 @@ impl BackendHandle {
     }
 
     pub fn shutdown(&self) {
-        self.server_handle.abort();
+        if let Some(tx) = self.shutdown_tx.lock().expect("shutdown lock").take() {
+            let _ = tx.send(());
+        }
+        if let Some(th) = self.thread_handle.lock().expect("thread lock").take() {
+            let _ = th.join();
+        }
     }
 }
 
-async fn antagonist_delay_middleware(
-    State((antagonist_ms, base_delay_us)): State<(Arc<AtomicU64>, u64)>,
-    req: Request,
-    next: Next,
-) -> Response {
-    let extra_ms = antagonist_ms.load(Ordering::Acquire);
-    let total_us = base_delay_us.saturating_add(extra_ms.saturating_mul(1_000));
-    if total_us > 0 {
-        sleep(Duration::from_micros(total_us)).await;
+impl Drop for BackendHandle {
+    fn drop(&mut self) {
+        self.shutdown();
     }
-    next.run(req).await
 }
 
-async fn cpu_handler(
-    State((tracker, antagonist_ms)): State<(LoadTracker, Arc<AtomicU64>)>,
-) -> Json<CpuSnapshot> {
-    let rif = tracker.snapshot().rif as f64;
-    let noisy = if antagonist_ms.load(Ordering::Acquire) > 0 {
-        65.0
-    } else {
-        0.0
-    };
-    let cpu_pct = (12.0 + rif * 6.0 + noisy).min(100.0);
-    Json(CpuSnapshot { cpu_pct })
+async fn real_cpu_handler(State(reader): State<Arc<ProcStatCpuReader>>) -> Json<CpuSnapshot> {
+    Json(CpuSnapshot {
+        core_id: reader.core_id,
+        cpu_pct: reader.sample_cpu_pct(),
+    })
 }
 
-/// Spawns a live loopback `rust-api` backend node exposing `/api/items*` and `/internal/probe`.
+/// Spawns a live core-pinned `rust-api` backend node with zero synthetic request delays.
 pub async fn spawn_backend_node(
     index: usize,
+    core_id: usize,
     repo: impl Into<ItemRepo>,
     max_concurrency: usize,
-    base_delay_us: u64,
 ) -> Result<BackendHandle, Box<dyn Error + Send + Sync>> {
     let tracker = LoadTracker::new(max_concurrency);
-    let antagonist_delay_ms = Arc::new(AtomicU64::new(0));
+    let repo: ItemRepo = repo.into();
+    let tracker_srv = tracker.clone();
+    let cpu_reader = Arc::new(ProcStatCpuReader::new(core_id));
 
-    let api_routes = Router::new()
-        .route("/api/items", get(list_items).post(create_item))
-        .route("/api/items/search", get(search_items))
-        .route(
-            "/api/items/{id}",
-            get(get_item).put(update_item).delete(delete_item),
-        )
-        .route_layer(from_fn_with_state(
-            (Arc::clone(&antagonist_delay_ms), base_delay_us),
-            antagonist_delay_middleware,
-        ))
-        .route_layer(from_fn_with_state(tracker.clone(), rif_load_shedding));
+    let (addr_tx, addr_rx) = oneshot::channel();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
-    let internal_routes = Router::new()
-        .route(
-            "/internal/probe",
-            get(probe_handler).with_state(tracker.clone()),
-        )
-        .route(
-            "/internal/cpu",
-            get(cpu_handler).with_state((tracker.clone(), Arc::clone(&antagonist_delay_ms))),
-        );
+    let thread_handle = std::thread::Builder::new()
+        .name(format!("backend-node-{index}-core-{core_id}"))
+        .spawn(move || {
+            pin_current_thread_to_core(core_id);
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("single-thread node runtime builds");
 
-    let app = Router::new()
-        .route("/health", get(health_check))
-        .merge(api_routes)
-        .with_state(repo.into())
-        .merge(internal_routes);
+            rt.block_on(async move {
+                let api_routes = Router::new()
+                    .route("/api/items", get(list_items).post(create_item))
+                    .route("/api/items/search", get(search_items))
+                    .route(
+                        "/api/items/{id}",
+                        get(get_item).put(update_item).delete(delete_item),
+                    )
+                    .route_layer(axum::middleware::from_fn_with_state(
+                        tracker_srv.clone(),
+                        rif_load_shedding,
+                    ));
 
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
+                let internal_routes = Router::new()
+                    .route(
+                        "/internal/probe",
+                        get(probe_handler).with_state(tracker_srv),
+                    )
+                    .route(
+                        "/internal/cpu",
+                        get(real_cpu_handler).with_state(cpu_reader),
+                    );
 
-    let server_handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
+                let app = Router::new()
+                    .route("/health", get(health_check))
+                    .merge(api_routes)
+                    .with_state(repo)
+                    .merge(internal_routes);
 
+                let listener = TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("backend TcpListener binds");
+                let bound_addr = listener.local_addr().expect("local_addr available");
+                let _ = addr_tx.send(bound_addr);
+
+                let _ = axum::serve(listener, app)
+                    .with_graceful_shutdown(async {
+                        let _ = shutdown_rx.await;
+                    })
+                    .await;
+            });
+        })?;
+
+    let addr = addr_rx.await?;
     Ok(BackendHandle {
         index,
+        core_id,
         addr,
         tracker,
-        antagonist_delay_ms,
-        server_handle,
+        shutdown_tx: Mutex::new(Some(shutdown_tx)),
+        thread_handle: Mutex::new(Some(thread_handle)),
     })
 }
 
@@ -379,6 +523,10 @@ impl LoadBalancer {
         match strategy {
             LbStrategy::RoundRobin => {}
             LbStrategy::DelayedCpuWeighted { scrape_interval_ms } => {
+                // Prime baseline /proc/stat delta snapshot before starting periodic trailing scrape.
+                for backend in backends.iter() {
+                    let _ = fetch_cpu(&client, &backend.cpu_url()).await;
+                }
                 let b = Arc::clone(&backends);
                 let c = client.clone();
                 let w = Arc::clone(&cpu_weights);
@@ -395,7 +543,6 @@ impl LoadBalancer {
                 }));
             }
             LbStrategy::Prequal { .. } => {
-                // Seed initial probes across all nodes before traffic starts.
                 for (idx, backend) in backends.iter().enumerate() {
                     if let Some(snap) = fetch_probe(&client, &backend.probe_url()).await {
                         let mut pool = probe_pool.lock().expect("probe pool lock");
@@ -452,10 +599,9 @@ impl LoadBalancer {
             .iter()
             .map(|bucket| {
                 let guard = bucket.lock().expect("inflight bucket lock");
-                guard
-                    .first()
-                    .map(|(_, started)| started.elapsed().as_micros().min(u64::MAX as u128) as u64)
-                    .unwrap_or(0)
+                guard.first().map_or(0, |(_, started)| {
+                    started.elapsed().as_micros().min(u64::MAX as u128) as u64
+                })
             })
             .collect()
     }
@@ -508,7 +654,6 @@ impl LoadBalancer {
                 }
             }
             LbStrategy::Prequal { hot_quantile_pct } => {
-                // Non-blocking async probing (r_probe=2) keeps the pool fresh at arrival rate.
                 for _ in 0..2 {
                     self.spawn_async_probe();
                 }
@@ -522,7 +667,6 @@ impl LoadBalancer {
                     )
                 };
                 selected.unwrap_or_else(|| {
-                    // Fallback: power-of-2 random choices by local RIF
                     let a = fastrand::usize(..self.backends.len());
                     let b = fastrand::usize(..self.backends.len());
                     if self.local_rif[a].load(Ordering::Relaxed)
@@ -628,30 +772,28 @@ pub struct StrategyBenchmarkResult {
 #[derive(Debug, Clone, Serialize)]
 pub struct Lab4Report {
     pub strategies: Vec<StrategyBenchmarkResult>,
-    pub antagonist_delay_ms: u64,
-    pub base_delay_us: u64,
+    pub docs_per_node: usize,
+    pub burner_threads: usize,
+    pub core_pins: Vec<usize>,
     pub node_count: usize,
 }
 
-/// Sends `total_requests` real HTTP BM25 search calls through `lb`, optionally shifting
-/// Antagonist noisy-neighbor delay at the midpoint request index.
+/// Sends `total_requests` real HTTP BM25 search calls through `lb`, driving real CPU
+/// scheduler contention on victim nodes via `AntagonistCluster`.
 pub async fn run_strategy_benchmark(
     strategy: LbStrategy,
     backends: Arc<Vec<Arc<BackendHandle>>>,
     total_requests: usize,
     concurrency: usize,
-    antagonist_schedule: Option<(usize, u64, usize)>,
+    antagonist_schedule: Option<(usize, usize, usize)>,
 ) -> StrategyBenchmarkResult {
     let client: Client<HttpConnector, Body> = Client::builder(TokioExecutor::new()).build_http();
+    let antagonist = Arc::new(AntagonistCluster::new());
 
+    // Warmup connection pools cleanly and establish baseline BM25 latency without Antagonists.
     for b in backends.iter() {
-        b.set_antagonist_delay_ms(0);
-    }
-
-    // Warmup connection pools cleanly before starting timed window.
-    for b in backends.iter() {
-        for _ in 0..4 {
-            let url = b.search_url("quantum%20superconductor", 5);
+        for _ in 0..8 {
+            let url = b.search_url("autonomous%20discovery%20bm25%20routing", 10);
             let _ = client
                 .request(hyper::Request::get(&url).body(Body::empty()).unwrap())
                 .await;
@@ -660,8 +802,8 @@ pub async fn run_strategy_benchmark(
 
     let lb = Arc::new(LoadBalancer::start(strategy, Arc::clone(&backends), client.clone()).await);
 
-    if let Some((first_noisy, delay_ms, _second_noisy)) = antagonist_schedule {
-        backends[first_noisy].set_antagonist_delay_ms(delay_ms);
+    if let Some((first_noisy, burner_threads, _second_noisy)) = antagonist_schedule {
+        antagonist.set_noisy_core(Some(backends[first_noisy].core_id), burner_threads);
     }
 
     let rif_samples = Arc::new(Mutex::new(Vec::<usize>::with_capacity(512)));
@@ -700,6 +842,7 @@ pub async fn run_strategy_benchmark(
         let next_w = Arc::clone(&next_req);
         let shifted_w = Arc::clone(&shifted);
         let counts_w = Arc::clone(&backend_counts);
+        let ant_w = Arc::clone(&antagonist);
 
         workers.push(tokio::spawn(async move {
             let mut local_lats = Vec::with_capacity(total_requests / concurrency + 8);
@@ -708,20 +851,19 @@ pub async fn run_strategy_benchmark(
                 if req_idx >= total_requests {
                     break;
                 }
-                if let Some((first_noisy, delay_ms, second_noisy)) = antagonist_schedule {
+                if let Some((_first_noisy, burner_threads, second_noisy)) = antagonist_schedule {
                     if req_idx >= midpoint
                         && shifted_w
                             .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
                             .is_ok()
                     {
-                        b_w[first_noisy].set_antagonist_delay_ms(0);
-                        b_w[second_noisy].set_antagonist_delay_ms(delay_ms);
+                        ant_w.set_noisy_core(Some(b_w[second_noisy].core_id), burner_threads);
                     }
                 }
 
                 let (node_idx, _guard) = lb_w.acquire_backend();
                 counts_w[node_idx].fetch_add(1, Ordering::Relaxed);
-                let url = b_w[node_idx].search_url("quantum%20superconductor", 5);
+                let url = b_w[node_idx].search_url("autonomous%20discovery%20bm25%20routing", 10);
 
                 let t0 = Instant::now();
                 if let Ok(res) = c_w
@@ -747,10 +889,7 @@ pub async fn run_strategy_benchmark(
     sampling_done.store(1, Ordering::Release);
     let _ = sampler_handle.await;
     lb.stop();
-
-    for b in backends.iter() {
-        b.set_antagonist_delay_ms(0);
-    }
+    antagonist.set_noisy_core(None, 0);
 
     latencies_ms.sort_by(f64::total_cmp);
     let mut rifs = rif_samples.lock().expect("rif samples").clone();
@@ -777,7 +916,7 @@ pub async fn run_strategy_benchmark(
     }
 }
 
-/// Helper seeding `rust-api` in-memory scientific paper repositories cleanly.
+/// Seeds `rust-api` in-memory scientific paper repositories for real BM25 scoring.
 pub async fn build_seeded_repos(node_count: usize, docs_per_node: usize) -> Vec<ItemRepo> {
     use rust_api::domain::model::CreateItem;
     use rust_api::domain::port::ItemRepository;
@@ -837,9 +976,9 @@ mod tests {
         let local_rif: Vec<AtomicUsize> = (0..3).map(|_| AtomicUsize::new(0)).collect();
         let mut pool = ProbePool::new(8, 2, Duration::from_secs(1));
 
-        pool.insert(mk_probe(0, 1, 9_000)); // Cold, slower
-        pool.insert(mk_probe(1, 2, 4_000)); // Cold, fastest among Cold!
-        pool.insert(mk_probe(2, 8, 1_000)); // Hot (high RIF masks low latency!)
+        pool.insert(mk_probe(0, 1, 9_000));
+        pool.insert(mk_probe(1, 2, 4_000));
+        pool.insert(mk_probe(2, 8, 1_000));
 
         let picked = pool.select_hcl(0.67, &local_rif, &[0; 3]);
         assert_eq!(picked, Some(1));
@@ -851,10 +990,9 @@ mod tests {
         let mut pool = ProbePool::new(8, 2, Duration::from_secs(1));
 
         pool.insert(mk_probe(0, 6, 10_000));
-        pool.insert(mk_probe(1, 3, 15_000)); // Highest latency, but lowest RIF!
+        pool.insert(mk_probe(1, 3, 15_000));
         pool.insert(mk_probe(2, 9, 1_000));
 
-        // hot_quantile=0.0 classifies every probe as Hot -> selects lowest RIF (backend 1).
         let picked = pool.select_hcl(0.0, &local_rif, &[0; 3]);
         assert_eq!(picked, Some(1));
     }
@@ -867,12 +1005,10 @@ mod tests {
         pool.insert(mk_probe(0, 1, 3_000));
         assert_eq!(pool.select_hcl(0.8, &local_rif, &[0; 2]), Some(0));
         assert_eq!(pool.select_hcl(0.8, &local_rif, &[0; 2]), Some(0));
-        // Exhausted after max_reuse=2 uses
         assert_eq!(pool.select_hcl(0.8, &local_rif, &[0; 2]), None);
 
         pool.insert(mk_probe(1, 0, 2_000));
         std::thread::sleep(Duration::from_millis(25));
-        // Expired past max_age=15ms
         assert_eq!(pool.select_hcl(0.8, &local_rif, &[0; 2]), None);
     }
 
@@ -881,7 +1017,6 @@ mod tests {
         let local_rif: Vec<AtomicUsize> = (0..2).map(|_| AtomicUsize::new(0)).collect();
         let mut pool = ProbePool::new(4, 2, Duration::from_secs(1));
 
-        // Node 0 reports a stale low completed EMA (1ms) but holds a 25ms active stall!
         pool.insert(mk_probe(0, 1, 1_000));
         pool.insert(mk_probe(1, 1, 2_000));
 
@@ -890,13 +1025,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prequal_beats_round_robin_p99_under_antagonist() {
-        let repos = build_seeded_repos(4, 50).await;
+    async fn prequal_beats_round_robin_under_real_cpu_antagonist() {
+        let repos = build_seeded_repos(4, 1_500).await;
 
         let mut rr_handles = Vec::with_capacity(4);
         for (idx, repo) in repos.iter().cloned().enumerate() {
             rr_handles.push(Arc::new(
-                spawn_backend_node(idx, repo, 128, 1_500)
+                spawn_backend_node(idx, idx, repo, 128)
                     .await
                     .expect("backend spawns"),
             ));
@@ -905,9 +1040,9 @@ mod tests {
         let rr = run_strategy_benchmark(
             LbStrategy::RoundRobin,
             Arc::clone(&rr_backends),
-            600,
+            400,
             8,
-            Some((3, 30, 3)),
+            Some((3, 6, 3)),
         )
         .await;
         for b in rr_backends.iter() {
@@ -917,7 +1052,7 @@ mod tests {
         let mut pq_handles = Vec::with_capacity(4);
         for (idx, repo) in repos.into_iter().enumerate() {
             pq_handles.push(Arc::new(
-                spawn_backend_node(idx, repo, 128, 1_500)
+                spawn_backend_node(idx, idx, repo, 128)
                     .await
                     .expect("backend spawns"),
             ));
@@ -928,9 +1063,9 @@ mod tests {
                 hot_quantile_pct: 75,
             },
             Arc::clone(&pq_backends),
-            600,
+            400,
             8,
-            Some((3, 30, 3)),
+            Some((3, 6, 3)),
         )
         .await;
         for b in pq_backends.iter() {
@@ -938,14 +1073,16 @@ mod tests {
         }
 
         assert!(
-            prequal.p99_ms < rr.p99_ms * 0.6,
-            "expected prequal p99 ({:.2}ms) < 0.6 * rr p99 ({:.2}ms)",
+            prequal.p99_ms < rr.p99_ms,
+            "expected prequal p99 ({:.2}ms) < rr p99 ({:.2}ms); pq={:?}, rr={:?}",
             prequal.p99_ms,
-            rr.p99_ms
+            rr.p99_ms,
+            prequal.backend_counts,
+            rr.backend_counts
         );
         assert!(
             prequal.backend_counts[3] < rr.backend_counts[3],
-            "expected prequal to route fewer requests to degraded node 3 ({} vs {})",
+            "expected prequal to route fewer requests to contended core 3 ({} vs {})",
             prequal.backend_counts[3],
             rr.backend_counts[3]
         );

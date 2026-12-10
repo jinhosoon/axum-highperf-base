@@ -729,6 +729,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "libc",
  "rust-api",
  "serde",
  "serde_json",
