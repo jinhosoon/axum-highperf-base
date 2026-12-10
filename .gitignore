@@ -27,5 +27,6 @@ graphify-out/
 result
 result-*
 
-# Personal local notes (keep locally, untrack from git)
+# Personal local notes & benchmark archive (keep locally, untrack from git)
 docs/career-ops-asteromorph.md
+local-labs/
