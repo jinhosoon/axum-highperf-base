@@ -205,6 +205,41 @@ impl InMemoryItemRepository {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// 일관된 전역 락 획득 순서(`index` → `shard`)로 데드락을 방지하고,
+    /// 이후 `.await` 없이 상태·샤드·역색인을 원자적으로 커밋하기 위한 헬퍼
+    async fn lock_index_and_shard(
+        &self,
+        id: Uuid,
+    ) -> (
+        tokio::sync::RwLockWriteGuard<'_, InvertedIndex>,
+        tokio::sync::RwLockWriteGuard<'_, HashMap<Uuid, Arc<Item>>>,
+    ) {
+        let idx = self.index.write().await;
+        let shard = self.shards[shard_index(id)].write().await;
+        (idx, shard)
+    }
+
+    /// Lock-free CAS로 최대 저장 용량(`MAX_ITEMS`)을 원자적으로 검증·예약
+    fn try_reserve_capacity(&self) -> Result<(), AppError> {
+        let mut current = self.count.load(Ordering::Acquire);
+        loop {
+            if current >= MAX_ITEMS {
+                return Err(AppError::TooManyRequests(
+                    "Maximum storage capacity reached".to_string(),
+                ));
+            }
+            match self.count.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(actual) => current = actual,
+            }
+        }
+    }
 }
 
 impl ItemRepository for InMemoryItemRepository {
@@ -225,73 +260,39 @@ impl ItemRepository for InMemoryItemRepository {
     async fn create(&self, input: CreateItem) -> Result<Arc<Item>, AppError> {
         let item = Arc::new(Item::try_new(input)?);
 
-        // Lock-free CAS로 최대 저장 용량 원자적 예약
-        let mut current = self.count.load(Ordering::Acquire);
-        loop {
-            if current >= MAX_ITEMS {
-                return Err(AppError::TooManyRequests(
-                    "Maximum storage capacity reached".to_string(),
-                ));
-            }
-            match self.count.compare_exchange_weak(
-                current,
-                current + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => current = actual,
-            }
-        }
-
-        {
-            let mut shard = self.shards[shard_index(item.id)].write().await;
-            shard.insert(item.id, Arc::clone(&item));
-        }
-        {
-            let mut idx = self.index.write().await;
-            idx.index_item(&item);
-        }
+        // 모든 쓰기 락을 먼저 획득한 뒤 `.await` 없이 용량 예약·삽입·색인을 완료해 취소 안전성 보장
+        let (mut idx, mut shard) = self.lock_index_and_shard(item.id).await;
+        self.try_reserve_capacity()?;
+        shard.insert(item.id, Arc::clone(&item));
+        idx.index_item(&item);
 
         Ok(item)
     }
 
     async fn update(&self, id: Uuid, input: UpdateItem) -> Result<Arc<Item>, AppError> {
-        let (old_item, updated_item) = {
-            let mut shard = self.shards[shard_index(id)].write().await;
-            let existing = shard
-                .get_mut(&id)
-                .ok_or_else(|| AppError::NotFound(format!("Item with id '{}' not found", id)))?;
-            let mut next = (**existing).clone();
-            next.apply_update(input)?;
-            let updated = Arc::new(next);
-            let old = std::mem::replace(existing, Arc::clone(&updated));
-            (old, updated)
-        };
+        let (mut idx, mut shard) = self.lock_index_and_shard(id).await;
+        let existing = shard
+            .get_mut(&id)
+            .ok_or_else(|| AppError::NotFound(format!("Item with id '{}' not found", id)))?;
+        let mut next = (**existing).clone();
+        next.apply_update(input)?;
+        let updated_item = Arc::new(next);
+        let old_item = std::mem::replace(existing, Arc::clone(&updated_item));
 
-        {
-            let mut idx = self.index.write().await;
-            idx.remove_item(&old_item);
-            idx.index_item(&updated_item);
-        }
+        idx.remove_item(&old_item);
+        idx.index_item(&updated_item);
 
         Ok(updated_item)
     }
 
     async fn delete(&self, id: Uuid) -> Result<(), AppError> {
-        let removed = {
-            let mut shard = self.shards[shard_index(id)].write().await;
-            shard
-                .remove(&id)
-                .ok_or_else(|| AppError::NotFound(format!("Item with id '{}' not found", id)))?
-        };
+        let (mut idx, mut shard) = self.lock_index_and_shard(id).await;
+        let removed = shard
+            .remove(&id)
+            .ok_or_else(|| AppError::NotFound(format!("Item with id '{}' not found", id)))?;
 
         self.count.fetch_sub(1, Ordering::AcqRel);
-
-        {
-            let mut idx = self.index.write().await;
-            idx.remove_item(&removed);
-        }
+        idx.remove_item(&removed);
 
         Ok(())
     }
@@ -403,5 +404,127 @@ mod tests {
             .await
             .unwrap();
         assert!(after_delete.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_create_does_not_leak_count_or_desync_index() {
+        let repo = InMemoryItemRepository::new();
+        let idx_guard = repo.index.write().await;
+
+        {
+            let fut = repo.create(CreateItem {
+                title: "Cancelled item".to_string(),
+                content: "Should never leak count or index".to_string(),
+            });
+            tokio::pin!(fut);
+            tokio::select! {
+                biased;
+                res = &mut fut => panic!("create unexpectedly completed while index locked: {res:?}"),
+                _ = tokio::task::yield_now() => {}
+            }
+        }
+        drop(idx_guard);
+
+        assert_eq!(repo.len(), 0);
+        assert!(repo.find_all().await.unwrap().is_empty());
+        assert!(repo
+            .search(SearchQuery::try_new("cancelled", Some(5)).unwrap())
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_delete_preserves_item_and_index_consistency() {
+        let repo = InMemoryItemRepository::new();
+        let item1 = repo
+            .create(CreateItem {
+                title: "grpc grpc".to_string(),
+                content: "x".to_string(),
+            })
+            .await
+            .unwrap();
+        let item2 = repo
+            .create(CreateItem {
+                title: "grpc".to_string(),
+                content: "x".to_string(),
+            })
+            .await
+            .unwrap();
+
+        let shard_guard = repo.shards[shard_index(item1.id)].write().await;
+        {
+            let fut = repo.delete(item1.id);
+            tokio::pin!(fut);
+            tokio::select! {
+                biased;
+                res = &mut fut => panic!("delete unexpectedly completed while shard locked: {res:?}"),
+                _ = tokio::task::yield_now() => {}
+            }
+        }
+        drop(shard_guard);
+
+        assert_eq!(repo.len(), 2);
+        assert!(repo.find_by_id(item1.id).await.unwrap().is_some());
+        let top1 = repo
+            .search(SearchQuery::try_new("grpc", Some(1)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(top1.len(), 1);
+        assert_eq!(top1[0].item.id, item1.id);
+
+        repo.delete(item1.id).await.unwrap();
+        assert_eq!(repo.len(), 1);
+        let after_real_delete = repo
+            .search(SearchQuery::try_new("grpc", Some(1)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(after_real_delete.len(), 1);
+        assert_eq!(after_real_delete[0].item.id, item2.id);
+    }
+
+    #[tokio::test]
+    async fn cancelled_update_preserves_original_item_and_index() {
+        let repo = InMemoryItemRepository::new();
+        let created = repo
+            .create(CreateItem {
+                title: "original title".to_string(),
+                content: "immutable body".to_string(),
+            })
+            .await
+            .unwrap();
+
+        let shard_guard = repo.shards[shard_index(created.id)].write().await;
+        {
+            let fut = repo.update(
+                created.id,
+                UpdateItem {
+                    title: Some("updated title".to_string()),
+                    content: None,
+                },
+            );
+            tokio::pin!(fut);
+            tokio::select! {
+                biased;
+                res = &mut fut => panic!("update unexpectedly completed while shard locked: {res:?}"),
+                _ = tokio::task::yield_now() => {}
+            }
+        }
+        drop(shard_guard);
+
+        let stored = repo.find_by_id(created.id).await.unwrap().unwrap();
+        assert_eq!(stored.title, "original title");
+        assert_eq!(
+            repo.search(SearchQuery::try_new("original", Some(5)).unwrap())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(repo
+            .search(SearchQuery::try_new("updated", Some(5)).unwrap())
+            .await
+            .unwrap()
+            .is_empty());
     }
 }

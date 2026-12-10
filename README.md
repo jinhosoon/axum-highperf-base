@@ -62,6 +62,8 @@ Arch Linux 환경에서 `release` 프로파일(`opt-level = 3`, `lto = true`, `c
 
 ### 로컬 실행 (Cargo Workspace)
 
+> **사전 요구사항**: `crates/grpc-service` 빌드에 `protoc`(`protobuf-compiler` / `protobuf`) 실행 파일이 필요합니다. 별도로 설치하거나 아래 `nix develop` 셸에 진입하면 바로 빌드·테스트할 수 있습니다.
+
 ```bash
 # 전체 워크스페이스 테스트 및 Lint 검증
 cargo test --workspace

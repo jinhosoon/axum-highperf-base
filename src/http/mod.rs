@@ -32,7 +32,10 @@ pub const MAX_BODY_SIZE: usize = 64 * 1024;
 /// 정적 디스패치 라우터를 구성합니다.
 pub fn create_router(repo: impl Into<ItemRepo>, config: &AppConfig) -> Router {
     let cors = build_cors_layer(config);
-    let load_tracker = LoadTracker::new(config.max_concurrency);
+    let max_rif = config
+        .max_concurrency
+        .min(tokio::sync::Semaphore::MAX_PERMITS);
+    let load_tracker = LoadTracker::new(max_rif);
 
     let api_routes = Router::new()
         .route("/api/items", get(list_items).post(create_item))
@@ -42,7 +45,7 @@ pub fn create_router(repo: impl Into<ItemRepo>, config: &AppConfig) -> Router {
             get(get_item).put(update_item).delete(delete_item),
         )
         .route_layer(from_fn_with_state(config.api_key.clone(), api_key_auth))
-        .route_layer(ConcurrencyLimitLayer::new(config.max_concurrency.max(1)))
+        .route_layer(ConcurrencyLimitLayer::new(max_rif.max(1)))
         .route_layer(from_fn_with_state(load_tracker.clone(), rif_load_shedding));
 
     let probe_route = Router::new()
