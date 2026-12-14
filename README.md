@@ -23,14 +23,16 @@ CI/CD: Developer → GitHub → GitHub Actions (RustSec + cargo test --workspace
 | 크레이트 / 바이너리 | 역할 | 프로토콜 / 포트 |
 |---|---|---|
 | `domain` (`crates/domain/`) | 외부 웹/DB 의존성 없는 순수 도메인 (`Item`, Newtype, `PageCursor`/`ItemPage`, `AppError`, `ItemRepository` Port) | Library Crate |
-| `rust-api` (`src/`) | 코어 어댑터, `Arc<Item>` 64-Shard `RwLock` + Top-K `BinaryHeap` BM25 + `BTreeSet` Keyset 페이징, CAS RIF Backpressure & `/internal/probe` | HTTP/1.1 (`PORT=8080`) |
-| `grpc-service` (`crates/grpc-service/`) | `ItemRepo` 재사용 `tonic` 0.14 gRPC 서버 (`Create/Get/Delete`, `SearchItemsStream`), accepted 소켓 `TCP_NODELAY` 적용 | HTTP/2 gRPC (`GRPC_PORT=50051`) |
+| `store-postgres` (`crates/store-postgres/`) | PostgreSQL 16 Outbound Adapter (`sqlx` 0.8 + `jiff-sqlx`, `GENERATED ALWAYS AS tsvector` + **GIN**, `(created_at DESC, id DESC)` Keyset 인덱스) | Library Crate (`postgres` feature) |
+| `rust-api` (`src/`) | 코어 어댑터, `Arc<Item>` 64-Shard `RwLock` + Top-K `BinaryHeap` BM25 + `BTreeSet` Keyset 페이징, `DATABASE_URL` 기반 Postgres 전환, CAS RIF Backpressure | HTTP/1.1 (`PORT=8080`) |
+| `grpc-service` (`crates/grpc-service/`) | `ItemRepo` 재사용 `tonic` 0.14 gRPC 서버 (`Create/Get/Delete`, `SearchItemsStream`), REST와 PostgreSQL 공유 가능, `TCP_NODELAY` 적용 | HTTP/2 gRPC (`GRPC_PORT=50051`) |
 
 ## 기술 스택
 
 | 영역 | 기술 |
 |---|---|
 | **백엔드 / 타입 설계** | Rust, Axum 0.8, Tokio, `thiserror`, Newtype (`ItemTitle`, `ItemContent`, `SearchQuery`), 닫힌 `enum ItemRepo` 정적 다형성 |
+| **영속 저장소 (DB)** | **PostgreSQL 16** (`sqlx` 0.8 + `jiff-sqlx`, runtime query, `websearch_to_tsquery` + `ts_rank(..., 1)` **GIN FTS**, `(created_at DESC, id DESC)` Keyset 인덱스) |
 | **검색 / 동시성 엔진** | 외부 검색 크레이트 없는 **인메모리 역색인(Inverted Index) + Okapi BM25** ($k_1=1.2, b=0.75$, 제목 가중치 2x), **`Arc<Item>` 64-Shard `RwLock`** |
 | **과부하 보호** | Lock-free CAS `LoadTracker` (Future 취소 안전 RAII `RifGuard`), Fail-Fast `503` Load Shedding, `GET /internal/probe` |
 | **gRPC / 스트리밍** | `tonic` 0.14 + `prost` 0.14 (`proto/items.proto`), Unary CRUD & BM25 `SearchItemsStream`, accepted 소켓 `TCP_NODELAY` |
@@ -70,11 +72,19 @@ Arch Linux 환경에서 `release` 프로파일(`opt-level = 3`, `lto = true`, `c
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 
-# 1) REST API 백엔드 실행 (http://0.0.0.0:8080)
+# 1) REST API 백엔드 실행 (http://0.0.0.0:8080 — DATABASE_URL 미설정 시 InMemory 모드)
 cargo run --release -p rust-api
 
-# 2) gRPC 서버 실행 (0.0.0.0:50051)
-cargo run --release -p grpc-service
+# 2) PostgreSQL 16 모드 실행 (REST + gRPC 공유 영속 저장소)
+docker compose up -d postgres
+DATABASE_URL="postgres://app:app_dev_password@127.0.0.1:5432/items" cargo run --release -p rust-api
+DATABASE_URL="postgres://app:app_dev_password@127.0.0.1:5432/items" cargo run --release -p grpc-service
+
+# 3) DB 어댑터 제외 빌드 (--no-default-features)
+cargo check -p rust-api --no-default-features
+
+# 4) PostgreSQL 라이브 통합 테스트
+DATABASE_URL="postgres://app:app_dev_password@127.0.0.1:5432/items" cargo test -p store-postgres -- --ignored
 ```
 
 ### Nix Flakes 재현 가능 빌드/개발 환경
@@ -128,6 +138,8 @@ docker run -p 8080:8080 rust-api
 | `rust-api` | `API_KEY` | *(미설정 시 비활성화)* | 쓰기 요청(`POST`/`PUT`/`DELETE`) 보호용 API 키 |
 | `rust-api` | `MAX_CONCURRENCY` | `1024` | RIF 백프레셔 / `503` Load Shedding 임계치 (`Semaphore::MAX_PERMITS` 상한 검증) |
 | `rust-api` | `MAX_IN_MEMORY_ITEMS` | `50000` | 인메모리 어댑터 최대 저장 항목 수 |
+| `rust-api` / `grpc-service` | `DATABASE_URL` | *(미설정 시 InMemory)* | PostgreSQL 접속 URI (설정 시 `PostgresItemRepository` 활성화 및 자동 마이그레이션) |
+| `rust-api` / `grpc-service` | `DB_MAX_CONNECTIONS` | `32` | PostgreSQL 커넥션 풀 최대 연결 수 (`1..=200`) |
 | `grpc-service` | `GRPC_HOST` / `GRPC_PORT` | `0.0.0.0` / `50051` | gRPC 서버 바인딩 호스트 및 포트 |
 
 ### 요청 예시
@@ -177,12 +189,18 @@ curl http://localhost:8080/internal/probe
 │   │       ├── model.rs                # Newtype, PageCursor/PageQuery/ItemPage, Item, ScoredItem
 │   │       ├── error.rs                # thiserror 기반 AppError
 │   │       └── port.rs                 # ItemRepository 저장소 계약
+│   ├── store-postgres/                 # [Postgres Adapter] sqlx 0.8 + jiff-sqlx + GIN FTS + Keyset
+│   │   ├── build.rs
+│   │   ├── migrations/
+│   │   │   └── 0001_create_items.sql   # items 테이블 + tsvector GIN + Keyset 인덱스
+│   │   └── src/lib.rs                  # PostgresPoolConfig, PostgresItemRepository
 │   └── grpc-service/                   # [gRPC Adapter] tonic HTTP/2 + Protobuf 서버
 │       ├── build.rs
 │       ├── proto/items.proto
 │       └── src/{lib.rs,main.rs}
 ├── tests/
 │   └── integration_test.rs             # REST, API Key 인증, Keyset 페이징, RIF Shedding 통합 테스트
+├── docker-compose.yml                  # 로컬 PostgreSQL 16 서비스 정의
 ├── flake.nix                           # Nix Flakes 재현 가능 개발/빌드 환경 (`flake.lock` 포함)
 ├── Dockerfile                          # 멀티 스테이지 빌드 (보안 강화 + 자체 헬스체크)
 ├── k8s/                                # Deployment (RollingUpdate), Service, HPA (2~10 Pods)

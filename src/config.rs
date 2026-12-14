@@ -10,6 +10,8 @@ pub struct AppConfig {
     pub max_concurrency: usize,
     pub max_in_memory_items: usize,
     pub request_timeout_secs: u64,
+    pub database_url: Option<String>,
+    pub db_max_connections: usize,
 }
 
 impl AppConfig {
@@ -41,6 +43,13 @@ impl AppConfig {
         let max_in_memory_items = Self::parse_max_in_memory_items(
             std::env::var("MAX_IN_MEMORY_ITEMS").ok().as_deref(),
         );
+        let database_url = std::env::var("DATABASE_URL")
+            .ok()
+            .map(|val| val.trim().to_string())
+            .filter(|val| !val.is_empty());
+        let db_max_connections = Self::parse_db_max_connections(
+            std::env::var("DB_MAX_CONNECTIONS").ok().as_deref(),
+        );
 
         Self {
             host,
@@ -50,6 +59,8 @@ impl AppConfig {
             max_concurrency,
             max_in_memory_items,
             request_timeout_secs: 10,
+            database_url,
+            db_max_connections,
         }
     }
 
@@ -68,6 +79,11 @@ impl AppConfig {
     /// `MAX_IN_MEMORY_ITEMS` 문자열을 양수(`>= 1`, 기본 `50_000`)로 파싱
     pub fn parse_max_in_memory_items(raw: Option<&str>) -> usize {
         Self::parse_positive_usize_bounded(raw, 50_000, usize::MAX)
+    }
+
+    /// `DB_MAX_CONNECTIONS` 문자열을 안전한 범위(`1..=200`, 기본 `32`)로 파싱
+    pub fn parse_db_max_connections(raw: Option<&str>) -> usize {
+        Self::parse_positive_usize_bounded(raw, 32, 200)
     }
 
     pub fn bind_addr(&self) -> String {
@@ -104,5 +120,14 @@ mod tests {
             AppConfig::parse_max_in_memory_items(Some("150000")),
             150_000
         );
+    }
+
+    #[test]
+    fn parse_db_max_connections_handles_bounds() {
+        assert_eq!(AppConfig::parse_db_max_connections(None), 32);
+        assert_eq!(AppConfig::parse_db_max_connections(Some("0")), 32);
+        assert_eq!(AppConfig::parse_db_max_connections(Some("201")), 32);
+        assert_eq!(AppConfig::parse_db_max_connections(Some("200")), 200);
+        assert_eq!(AppConfig::parse_db_max_connections(Some("64")), 64);
     }
 }

@@ -28,6 +28,10 @@ pub fn app_error_to_status(err: AppError) -> Status {
         AppError::NotFound(msg) => Status::not_found(msg),
         AppError::Unauthorized(msg) => Status::unauthenticated(msg),
         AppError::TooManyRequests(msg) => Status::resource_exhausted(msg),
+        AppError::Internal(msg) => {
+            tracing::error!(error = %msg, "internal storage or server error");
+            Status::internal("Internal server error")
+        }
     }
 }
 
@@ -314,6 +318,93 @@ mod tests {
         let top_title = hits[0].item.as_ref().expect("item field present").title.as_str();
         assert_eq!(top_title, "Autonomous Science gRPC BM25 Engine");
         assert!(hits[0].score > hits[1].score);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live PostgreSQL instance configured via DATABASE_URL"]
+    async fn live_postgres_rest_to_grpc_shared_storage_roundtrip() {
+        let database_url =
+            std::env::var("DATABASE_URL").expect("DATABASE_URL must be set for ignored PG tests");
+        let config = rust_api::AppConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            allowed_origins: vec![],
+            api_key: None,
+            max_concurrency: 128,
+            max_in_memory_items: 50_000,
+            request_timeout_secs: 5,
+            database_url: Some(database_url),
+            db_max_connections: 4,
+        };
+
+        let rest_repo = ItemRepo::from_config(&config)
+            .await
+            .expect("rest_repo connects to postgres");
+        let grpc_repo = ItemRepo::from_config(&config)
+            .await
+            .expect("grpc_repo connects to postgres");
+        assert_eq!(rest_repo.backend_name(), "PostgreSQL");
+        assert_eq!(grpc_repo.backend_name(), "PostgreSQL");
+
+        let title = "Calculation of prompt diphoton production cross sections at Tevatron and LHC energies";
+        let content = "A fully differential calculation in perturbative quantum chromodynamics is presented for the production of massive photon pairs at hadron colliders. All next-to-leading order perturbative contributions from quark-antiquark, gluon-(anti)quark, and gluon-gluon subprocesses are included, as well as all-orders resummation of initial-state gluon radiation valid at next-to-next-to-leading logarithmic accuracy. The region of phase space is specified in which the calculation is most reliable. Good agreement is demonstrated with data from the Fermilab Tevatron, and predictions are made for more detailed tests with CDF and DO data. Predictions are shown for distributions of diphoton pairs produced at the energy of the Large Hadron Collider (LHC). Distributions of the diphoton pairs from the decay of a Higgs boson are contrasted with those produced from QCD processes at the LHC, showing that enhanced sensitivity to the signal can be obtained with judicious selection of events.";
+
+        let created = rest_repo
+            .create(rust_api::domain::model::CreateItem {
+                title: title.to_string(),
+                content: content.to_string(),
+            })
+            .await
+            .expect("REST repo creates real arXiv item in PostgreSQL");
+
+        let (addr, server) = spawn_grpc_server(grpc_repo)
+            .await
+            .expect("gRPC server binds");
+        let mut client = ItemServiceClient::connect(format!("http://{addr}"))
+            .await
+            .expect("gRPC client connects");
+
+        let fetched = client
+            .get_item(pb::GetItemRequest {
+                id: created.id.to_string(),
+            })
+            .await
+            .expect("gRPC GetItem sees item created via REST adapter")
+            .into_inner();
+        assert_eq!(fetched.id, created.id.to_string());
+        assert_eq!(fetched.title, title);
+        assert_eq!(fetched.content, content);
+
+        let mut stream = client
+            .search_items_stream(pb::SearchItemsRequest {
+                query: "diphoton tevatron lhc chromodynamics".to_string(),
+                limit: 10,
+            })
+            .await
+            .expect("gRPC SearchItemsStream succeeds against PostgreSQL")
+            .into_inner();
+        let mut matched_ids = Vec::new();
+        while let Some(reply) = stream.message().await.expect("stream reply") {
+            if let Some(item) = reply.item {
+                matched_ids.push(item.id);
+            }
+        }
+        assert!(matched_ids.contains(&created.id.to_string()));
+
+        rest_repo
+            .delete(created.id)
+            .await
+            .expect("REST repo deletes item from PostgreSQL");
+
+        let missing_err = client
+            .get_item(pb::GetItemRequest {
+                id: created.id.to_string(),
+            })
+            .await
+            .expect_err("gRPC GetItem sees deletion from REST adapter");
+        assert_eq!(missing_err.code(), Code::NotFound);
 
         server.abort();
     }

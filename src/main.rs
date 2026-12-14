@@ -13,7 +13,13 @@ async fn main() {
     telemetry::init_tracing();
 
     // ── 의존성 주입 (Outbound Adapter → Inbound HTTP Router) ──
-    let repository = ItemRepo::in_memory_with_max_items(config.max_in_memory_items);
+    let repository = ItemRepo::from_config(&config)
+        .await
+        .expect("Failed to initialize item repository");
+    tracing::info!(
+        backend = repository.backend_name(),
+        "Storage adapter initialized"
+    );
     let app = create_router(repository, &config);
 
     // ── 서버 시작 & Graceful Shutdown ──

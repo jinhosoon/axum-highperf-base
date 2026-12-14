@@ -1,0 +1,29 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app_dev_password
+      POSTGRES_DB: items
+    ports:
+      - "127.0.0.1:5432:5432"
+    command:
+      [
+        "postgres",
+        "-c",
+        "shared_buffers=256MB",
+        "-c",
+        "work_mem=16MB",
+        "-c",
+        "effective_cache_size=768MB",
+      ]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d items"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+volumes:
+  postgres_data:

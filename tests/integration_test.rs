@@ -20,6 +20,8 @@ fn test_config(api_key: Option<&str>) -> AppConfig {
         max_concurrency: 128,
         max_in_memory_items: 50_000,
         request_timeout_secs: 5,
+        database_url: None,
+        db_max_connections: 32,
     }
 }
 

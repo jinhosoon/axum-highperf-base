@@ -18,4 +18,7 @@ pub enum AppError {
     /// 저장 용량 초과 등 요청 제한 (429)
     #[error("{0}")]
     TooManyRequests(String),
+    /// 내부 저장소/인프라 오류 (500)
+    #[error("{0}")]
+    Internal(String),
 }
