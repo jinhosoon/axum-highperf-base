@@ -40,12 +40,13 @@ impl ItemRepo {
         if let Some(database_url) = config.database_url.as_deref() {
             #[cfg(feature = "postgres")]
             {
-                let max_conns = u32::try_from(config.db_max_connections).unwrap_or(32);
-                let repo = PostgresItemRepository::connect(
-                    database_url,
-                    PostgresPoolConfig::with_max_connections(max_conns),
-                )
-                .await?;
+                use std::time::Duration;
+
+                let max_conns = u32::try_from(config.db_max_connections).unwrap_or(12);
+                let mut pool_cfg = PostgresPoolConfig::with_max_connections(max_conns);
+                pool_cfg.statement_timeout = Duration::from_millis(config.db_statement_timeout_ms);
+                pool_cfg.search_max_concurrency = config.db_search_max_concurrency;
+                let repo = PostgresItemRepository::connect(database_url, pool_cfg).await?;
                 repo.migrate().await?;
                 return Ok(Self::Postgres(repo));
             }

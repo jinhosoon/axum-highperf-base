@@ -1,5 +1,9 @@
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
+
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing;
 
 use domain::{
     error::AppError,
@@ -11,20 +15,31 @@ use domain::{
 };
 use jiff_sqlx::{Timestamp as SqlxTimestamp, ToSqlx as _};
 use sqlx::{
-    postgres::{PgPoolOptions, PgRow},
-    PgPool, Row,
+    postgres::{PgConnectOptions, PgPoolOptions, PgRow},
+    Executor as _, PgPool, Row,
 };
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
-/// PostgreSQL 커넥션 풀 설정
+/// 호스트 CPU 코어 수를 기반으로 PostgreSQL 커넥션 풀 기본 상한 산출 (`(cores * 2).clamp(4, 32)`)
+pub fn default_max_connections() -> u32 {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    cpus.saturating_mul(2).clamp(4, 32) as u32
+}
+
+/// PostgreSQL 커넥션 풀 및 쿼리 격리(Bulkhead / Timeout) 설정
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PostgresPoolConfig {
     pub max_connections: u32,
     pub min_connections: u32,
     pub acquire_timeout: Duration,
     pub idle_timeout: Duration,
+    pub statement_timeout: Duration,
+    pub search_max_concurrency: usize,
 }
 
 impl PostgresPoolConfig {
@@ -33,6 +48,7 @@ impl PostgresPoolConfig {
         Self {
             max_connections: clamped_max,
             min_connections: 4.min(clamped_max),
+            search_max_concurrency: ((clamped_max as usize) / 2).max(1),
             ..Self::default()
         }
     }
@@ -40,15 +56,23 @@ impl PostgresPoolConfig {
     pub fn resolved_min_connections(&self) -> u32 {
         self.min_connections.min(self.max_connections.max(1))
     }
+
+    pub fn resolved_search_max_concurrency(&self) -> usize {
+        let max_conns = self.max_connections.max(1) as usize;
+        self.search_max_concurrency.clamp(1, max_conns)
+    }
 }
 
 impl Default for PostgresPoolConfig {
     fn default() -> Self {
+        let max_connections = default_max_connections();
         Self {
-            max_connections: 32,
-            min_connections: 4,
+            max_connections,
+            min_connections: 4.min(max_connections),
             acquire_timeout: Duration::from_secs(3),
             idle_timeout: Duration::from_secs(300),
+            statement_timeout: Duration::from_secs(5),
+            search_max_concurrency: ((max_connections as usize) / 2).max(1),
         }
     }
 }
@@ -57,6 +81,8 @@ impl Default for PostgresPoolConfig {
 #[derive(Debug, Clone)]
 pub struct PostgresItemRepository {
     pool: PgPool,
+    search_semaphore: Arc<Semaphore>,
+    search_acquire_timeout: Duration,
 }
 
 impl PostgresItemRepository {
@@ -64,22 +90,44 @@ impl PostgresItemRepository {
     pub async fn connect(database_url: &str, config: PostgresPoolConfig) -> Result<Self, AppError> {
         let max_conns = config.max_connections.max(1);
         let min_conns = config.resolved_min_connections();
+        let search_concurrency = config.resolved_search_max_concurrency();
+        let statement_timeout_ms = config.statement_timeout.as_millis().clamp(100, 60_000) as u64;
+
+        let connect_options = PgConnectOptions::from_str(database_url)
+            .map_err(map_db_error)?
+            .application_name("rust-api");
 
         let pool = PgPoolOptions::new()
             .max_connections(max_conns)
             .min_connections(min_conns)
             .acquire_timeout(config.acquire_timeout)
             .idle_timeout(Some(config.idle_timeout))
-            .connect(database_url)
+            .after_connect(move |conn, _meta| {
+                let sql = format!("SET statement_timeout = '{}ms'", statement_timeout_ms);
+                Box::pin(async move {
+                    conn.execute(sql.as_str()).await?;
+                    Ok(())
+                })
+            })
+            .connect_with(connect_options)
             .await
             .map_err(map_db_error)?;
 
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            search_semaphore: Arc::new(Semaphore::new(search_concurrency)),
+            search_acquire_timeout: config.acquire_timeout,
+        })
     }
 
     /// 기존 `PgPool`로부터 저장소 인스턴스 생성 (테스트 또는 커스텀 풀 공유용)
     pub fn from_pool(pool: PgPool) -> Self {
-        Self { pool }
+        let defaults = PostgresPoolConfig::default();
+        Self {
+            pool,
+            search_semaphore: Arc::new(Semaphore::new(defaults.resolved_search_max_concurrency())),
+            search_acquire_timeout: defaults.acquire_timeout,
+        }
     }
 
     /// 내부 `PgPool` 참조 반환 (트랜잭션 또는 마이그레이션 제어용)
@@ -130,6 +178,10 @@ fn map_db_error(err: sqlx::Error) -> AppError {
         }
         if code == "23505" {
             return AppError::BadRequest("Item already exists".to_string());
+        }
+        if code == "57014" {
+            tracing::warn!(sqlstate = %code, "postgres query cancelled by statement_timeout");
+            return AppError::Internal("Database query timed out".to_string());
         }
     }
 
@@ -306,6 +358,29 @@ impl ItemRepository for PostgresItemRepository {
     }
 
     async fn search(&self, query: SearchQuery) -> Result<Vec<ScoredItem>, AppError> {
+        let _search_permit = match tokio::time::timeout(
+            self.search_acquire_timeout,
+            self.search_semaphore.acquire(),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_closed)) => {
+                return Err(AppError::Internal(
+                    "Search concurrency limiter closed".to_string(),
+                ));
+            }
+            Err(_elapsed) => {
+                tracing::warn!(
+                    timeout_ms = self.search_acquire_timeout.as_millis() as u64,
+                    "search bulkhead concurrency limit saturated"
+                );
+                return Err(AppError::TooManyRequests(
+                    "Search concurrency limit reached; please retry".to_string(),
+                ));
+            }
+        };
+
         let limit = i64::try_from(query.limit())
             .map_err(|_| AppError::BadRequest("Search limit out of range".to_string()))?;
 
@@ -369,21 +444,57 @@ mod tests {
     #[test]
     fn default_pool_config_has_bounded_settings() {
         let cfg = PostgresPoolConfig::default();
-        assert_eq!(cfg.max_connections, 32);
-        assert_eq!(cfg.min_connections, 4);
+        let expected_max = default_max_connections();
+        assert!((4..=32).contains(&expected_max));
+        assert_eq!(cfg.max_connections, expected_max);
+        assert_eq!(cfg.min_connections, 4.min(expected_max));
         assert_eq!(cfg.acquire_timeout, Duration::from_secs(3));
         assert_eq!(cfg.idle_timeout, Duration::from_secs(300));
+        assert_eq!(cfg.statement_timeout, Duration::from_secs(5));
+        assert_eq!(
+            cfg.resolved_search_max_concurrency(),
+            ((expected_max as usize) / 2).max(1)
+        );
     }
 
     #[test]
-    fn pool_config_clamps_min_connections_to_max() {
+    fn pool_config_clamps_min_and_search_concurrency() {
         let cfg = PostgresPoolConfig::with_max_connections(2);
         assert_eq!(cfg.max_connections, 2);
         assert_eq!(cfg.resolved_min_connections(), 2);
+        assert_eq!(cfg.resolved_search_max_concurrency(), 1);
+
+        let mut custom = PostgresPoolConfig::with_max_connections(12);
+        custom.search_max_concurrency = 99;
+        assert_eq!(custom.resolved_search_max_concurrency(), 12);
 
         let zero_cfg = PostgresPoolConfig::with_max_connections(0);
         assert_eq!(zero_cfg.max_connections, 1);
         assert_eq!(zero_cfg.resolved_min_connections(), 1);
+        assert_eq!(zero_cfg.resolved_search_max_concurrency(), 1);
+    }
+
+    #[test]
+    fn isolated_search_path_url_preserves_query_params_and_parses_in_sqlx() {
+        let plain = testing::append_search_path_to_url(
+            "postgres://app:pass@127.0.0.1:5432/items",
+            "test_schema_1",
+        );
+        assert_eq!(
+            plain,
+            "postgres://app:pass@127.0.0.1:5432/items?options=-c%20search_path%3Dtest_schema_1"
+        );
+        assert!(PgConnectOptions::from_str(&plain).is_ok());
+
+        let with_params = testing::append_search_path_to_url(
+            "postgres://app:pass@127.0.0.1:5432/items?sslmode=disable",
+            "test_schema_2",
+        );
+        assert_eq!(
+            with_params,
+            "postgres://app:pass@127.0.0.1:5432/items?sslmode=disable&options=-c%20search_path%3Dtest_schema_2"
+        );
+        assert!(PgConnectOptions::from_str(&with_params).is_ok());
     }
 
     #[test]
@@ -407,116 +518,177 @@ mod tests {
         assert!(ddl.contains("idx_items_created_id"));
         assert!(ddl.contains("idx_items_search_tsv_gin"));
         assert!(ddl.contains("USING GIN (search_tsv)"));
+
+        let tune_ddl = include_str!("../migrations/0002_tune_fts_storage.sql");
+        assert!(tune_ddl.contains("SET STORAGE MAIN"));
+        assert!(tune_ddl.contains("COMPRESSION lz4"));
     }
 
     #[tokio::test]
     #[ignore = "requires live PostgreSQL instance configured via DATABASE_URL"]
     async fn live_postgres_crud_keyset_and_gin_search_with_real_arxiv_papers() {
-        let database_url =
-            std::env::var("DATABASE_URL").expect("DATABASE_URL must be set for ignored PG tests");
-        let repo = PostgresItemRepository::connect(
-            &database_url,
-            PostgresPoolConfig::with_max_connections(4),
-        )
-        .await
-        .expect("connect to postgres");
-        repo.migrate().await.expect("run migrations");
-        repo.health_check().await.expect("health check passes");
+        testing::with_isolated_postgres(|ctx| async move {
+            let repo = &ctx.repo;
+            repo.health_check().await.expect("health check passes");
+            assert!(
+                repo.find_all().await.expect("initial find_all").is_empty(),
+                "isolated schema must start empty regardless of public.items rows"
+            );
 
-        let mut created_ids = Vec::with_capacity(REAL_ARXIV_PAPERS.len());
-        for (title, content) in REAL_ARXIV_PAPERS {
-            let item = repo
-                .create(CreateItem {
-                    title: title.to_string(),
-                    content: content.to_string(),
-                })
+            let mut created_ids = Vec::with_capacity(REAL_ARXIV_PAPERS.len());
+            for (title, content) in REAL_ARXIV_PAPERS {
+                let item = repo
+                    .create(CreateItem {
+                        title: title.to_string(),
+                        content: content.to_string(),
+                    })
+                    .await
+                    .expect("create real arxiv paper");
+                created_ids.push(item.id);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(repo.find_all().await.expect("find_all 5").len(), 5);
+
+            let first = repo
+                .find_by_id(created_ids[0])
                 .await
-                .expect("create real arxiv paper");
-            created_ids.push(item.id);
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+                .expect("find_by_id query")
+                .expect("created paper exists");
+            assert_eq!(first.title.as_str(), REAL_ARXIV_PAPERS[0].0);
 
-        // Clean helper closure on panic? Better: clean up explicitly at end, and verify each created item first
-        let first = repo
-            .find_by_id(created_ids[0])
-            .await
-            .expect("find_by_id query")
-            .expect("created paper exists");
-        assert_eq!(first.title.as_str(), REAL_ARXIV_PAPERS[0].0);
-
-        // Partial update preserves content when only title changes, and returns exact updated Item
-        let updated_title = "Calculation of prompt diphoton production cross sections (Tevatron/LHC)";
-        let updated = repo
-            .update(
-                created_ids[0],
-                UpdateItem {
-                    title: Some(updated_title.to_string()),
-                    content: None,
-                },
-            )
-            .await
-            .expect("partial update");
-        assert_eq!(updated.title.as_str(), updated_title);
-        assert_eq!(updated.content.as_str(), REAL_ARXIV_PAPERS[0].1);
-
-        // Keyset pagination across multiple pages (created_at DESC, id DESC)
-        let page1 = repo
-            .find_page(PageQuery::try_new(Some(2), None).unwrap())
-            .await
-            .expect("find_page 1");
-        assert_eq!(page1.items.len(), 2);
-        assert!(page1.has_more);
-        let cursor1 = page1.next_cursor.as_deref().expect("page1 next_cursor");
-        assert_eq!(page1.items[0].id, created_ids[4]);
-        assert_eq!(page1.items[1].id, created_ids[3]);
-
-        let page2 = repo
-            .find_page(PageQuery::try_new(Some(2), Some(cursor1)).unwrap())
-            .await
-            .expect("find_page 2");
-        assert_eq!(page2.items.len(), 2);
-        assert_eq!(page2.items[0].id, created_ids[2]);
-        assert_eq!(page2.items[1].id, created_ids[1]);
-
-        // GIN Full-Text Search with English stemming & setweight('A') title boost
-        let quantum_hits = repo
-            .search(SearchQuery::try_new("quantum", Some(10)).unwrap())
-            .await
-            .expect("search quantum");
-        assert!(!quantum_hits.is_empty());
-        assert!(quantum_hits.windows(2).all(|w| w[0].score >= w[1].score));
-
-        let polymer_hits = repo
-            .search(SearchQuery::try_new("polymer quantum harmonic cosmology", Some(10)).unwrap())
-            .await
-            .expect("search polymer quantum paper");
-        assert!(polymer_hits.iter().any(|h| h.item.id == created_ids[2]));
-
-        let diphoton_hits = repo
-            .search(
-                SearchQuery::try_new(
-                    "diphoton tevatron lhc chromodynamics",
-                    Some(10),
+            // Partial update preserves content when only title changes, and returns exact updated Item
+            let updated_title =
+                "Calculation of prompt diphoton production cross sections (Tevatron/LHC)";
+            let updated = repo
+                .update(
+                    created_ids[0],
+                    UpdateItem {
+                        title: Some(updated_title.to_string()),
+                        content: None,
+                    },
                 )
-                .unwrap(),
-            )
-            .await
-            .expect("search diphoton");
-        assert!(diphoton_hits.iter().any(|h| h.item.id == created_ids[0]));
+                .await
+                .expect("partial update");
+            assert_eq!(updated.title.as_str(), updated_title);
+            assert_eq!(updated.content.as_str(), REAL_ARXIV_PAPERS[0].1);
 
-        let stopword_hits = repo
-            .search(SearchQuery::try_new("the", Some(10)).unwrap())
-            .await
-            .expect("stopword search should succeed with empty results");
-        assert!(stopword_hits.is_empty());
+            // Exhaustive Keyset pagination across all 3 pages (2 + 2 + 1) inside isolated schema
+            let page1 = repo
+                .find_page(PageQuery::try_new(Some(2), None).unwrap())
+                .await
+                .expect("find_page 1");
+            assert_eq!(page1.items.len(), 2);
+            assert!(page1.has_more);
+            let cursor1 = page1.next_cursor.as_deref().expect("page1 next_cursor");
+            assert_eq!(page1.items[0].id, created_ids[4]);
+            assert_eq!(page1.items[1].id, created_ids[3]);
 
-        // Cleanup & Delete NotFound verification
-        for id in created_ids {
-            repo.delete(id).await.expect("delete created paper");
-            let deleted = repo.find_by_id(id).await.expect("lookup after delete");
-            assert!(deleted.is_none());
-            let err = repo.delete(id).await.unwrap_err();
-            assert_eq!(err, AppError::NotFound(format!("Item with id '{}' not found", id)));
-        }
+            let page2 = repo
+                .find_page(PageQuery::try_new(Some(2), Some(cursor1)).unwrap())
+                .await
+                .expect("find_page 2");
+            assert_eq!(page2.items.len(), 2);
+            assert!(page2.has_more);
+            let cursor2 = page2.next_cursor.as_deref().expect("page2 next_cursor");
+            assert_eq!(page2.items[0].id, created_ids[2]);
+            assert_eq!(page2.items[1].id, created_ids[1]);
+
+            let page3 = repo
+                .find_page(PageQuery::try_new(Some(2), Some(cursor2)).unwrap())
+                .await
+                .expect("find_page 3");
+            assert_eq!(page3.items.len(), 1);
+            assert_eq!(page3.items[0].id, created_ids[0]);
+            assert!(!page3.has_more);
+            assert!(page3.next_cursor.is_none());
+
+            // GIN Full-Text Search with English stemming & setweight('A') title boost
+            let quantum_hits = repo
+                .search(SearchQuery::try_new("quantum", Some(10)).unwrap())
+                .await
+                .expect("search quantum");
+            assert!(!quantum_hits.is_empty());
+            assert!(quantum_hits.windows(2).all(|w| w[0].score >= w[1].score));
+            assert!(quantum_hits.iter().any(|h| h.item.id == created_ids[2]));
+            assert!(quantum_hits.iter().any(|h| h.item.id == created_ids[4]));
+
+            let diphoton_hits = repo
+                .search(SearchQuery::try_new("diphoton", Some(10)).unwrap())
+                .await
+                .expect("search diphoton");
+            assert_eq!(diphoton_hits.len(), 1);
+            assert_eq!(diphoton_hits[0].item.id, created_ids[0]);
+
+            let stopword_hits = repo
+                .search(SearchQuery::try_new("the", Some(10)).unwrap())
+                .await
+                .expect("stopword search should succeed with empty results");
+            assert!(stopword_hits.is_empty());
+
+            // Cleanup & Delete NotFound verification
+            for id in created_ids {
+                repo.delete(id).await.expect("delete created paper");
+                let deleted = repo.find_by_id(id).await.expect("lookup after delete");
+                assert!(deleted.is_none());
+                let err = repo.delete(id).await.unwrap_err();
+                assert_eq!(
+                    err,
+                    AppError::NotFound(format!("Item with id '{}' not found", id))
+                );
+            }
+            assert!(repo.find_all().await.expect("final empty").is_empty());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live PostgreSQL instance configured via DATABASE_URL"]
+    async fn live_postgres_isolated_schema_drops_even_on_panic() {
+        let recorded_schema = Arc::new(std::sync::Mutex::new(None::<String>));
+        let recorded_for_task = Arc::clone(&recorded_schema);
+
+        let join = tokio::spawn(async move {
+            testing::with_isolated_postgres(move |ctx| async move {
+                *recorded_for_task.lock().unwrap() = Some(ctx.schema_name.clone());
+                ctx.repo
+                    .create(CreateItem {
+                        title: REAL_ARXIV_PAPERS[4].0.to_string(),
+                        content: REAL_ARXIV_PAPERS[4].1.to_string(),
+                    })
+                    .await
+                    .expect("insert before simulated panic");
+                panic!("simulated test failure to verify schema cleanup");
+            })
+            .await;
+        })
+        .await;
+
+        assert!(join.expect_err("panic propagates to caller").is_panic());
+        let schema_name = recorded_schema
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("schema name captured");
+
+        let base_url =
+            std::env::var("DATABASE_URL").expect("DATABASE_URL must be set for ignored PG tests");
+        let admin_pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&base_url)
+            .await
+            .expect("connect admin pool to inspect schemas");
+        let remaining: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM information_schema.schemata WHERE schema_name = $1",
+        )
+        .bind(&schema_name)
+        .fetch_one(&admin_pool)
+        .await
+        .expect("query schemata");
+        admin_pool.close().await;
+
+        assert_eq!(
+            remaining, 0,
+            "isolated schema must be dropped even when the test panics"
+        );
     }
 }

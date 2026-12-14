@@ -536,6 +536,7 @@ version = "0.1.0"
 dependencies = [
  "prost",
  "rust-api",
+ "store-postgres",
  "tokio",
  "tokio-stream",
  "tonic",

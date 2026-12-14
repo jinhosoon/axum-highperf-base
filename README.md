@@ -32,7 +32,7 @@ CI/CD: Developer → GitHub → GitHub Actions (RustSec + cargo test --workspace
 | 영역 | 기술 |
 |---|---|
 | **백엔드 / 타입 설계** | Rust, Axum 0.8, Tokio, `thiserror`, Newtype (`ItemTitle`, `ItemContent`, `SearchQuery`), 닫힌 `enum ItemRepo` 정적 다형성 |
-| **영속 저장소 (DB)** | **PostgreSQL 16** (`sqlx` 0.8 + `jiff-sqlx`, runtime query, `websearch_to_tsquery` + `ts_rank(..., 1)` **GIN FTS**, `(created_at DESC, id DESC)` Keyset 인덱스) |
+| **영속 저장소 (DB)** | **PostgreSQL 16** (`sqlx` 0.8 + `jiff-sqlx`, runtime query, `STORAGE MAIN` + `LZ4`, `websearch_to_tsquery` + `ts_rank(..., 1)` **GIN FTS**, `(created_at DESC, id DESC)` Keyset 인덱스, Search Bulkhead & `statement_timeout`) |
 | **검색 / 동시성 엔진** | 외부 검색 크레이트 없는 **인메모리 역색인(Inverted Index) + Okapi BM25** ($k_1=1.2, b=0.75$, 제목 가중치 2x), **`Arc<Item>` 64-Shard `RwLock`** |
 | **과부하 보호** | Lock-free CAS `LoadTracker` (Future 취소 안전 RAII `RifGuard`), Fail-Fast `503` Load Shedding, `GET /internal/probe` |
 | **gRPC / 스트리밍** | `tonic` 0.14 + `prost` 0.14 (`proto/items.proto`), Unary CRUD & BM25 `SearchItemsStream`, accepted 소켓 `TCP_NODELAY` |
@@ -83,8 +83,8 @@ DATABASE_URL="postgres://app:app_dev_password@127.0.0.1:5432/items" cargo run --
 # 3) DB 어댑터 제외 빌드 (--no-default-features)
 cargo check -p rust-api --no-default-features
 
-# 4) PostgreSQL 라이브 통합 테스트
-DATABASE_URL="postgres://app:app_dev_password@127.0.0.1:5432/items" cargo test -p store-postgres -- --ignored
+# 4) PostgreSQL 라이브 통합 테스트 (테스트별 격리 임시 스키마 `test_<uuid>` + Panic-Safe 자동 삭제)
+DATABASE_URL="postgres://app:app_dev_password@127.0.0.1:5432/items" cargo test --workspace -- --ignored
 ```
 
 ### Nix Flakes 재현 가능 빌드/개발 환경
@@ -139,7 +139,9 @@ docker run -p 8080:8080 rust-api
 | `rust-api` | `MAX_CONCURRENCY` | `1024` | RIF 백프레셔 / `503` Load Shedding 임계치 (`Semaphore::MAX_PERMITS` 상한 검증) |
 | `rust-api` | `MAX_IN_MEMORY_ITEMS` | `50000` | 인메모리 어댑터 최대 저장 항목 수 |
 | `rust-api` / `grpc-service` | `DATABASE_URL` | *(미설정 시 InMemory)* | PostgreSQL 접속 URI (설정 시 `PostgresItemRepository` 활성화 및 자동 마이그레이션) |
-| `rust-api` / `grpc-service` | `DB_MAX_CONNECTIONS` | `32` | PostgreSQL 커넥션 풀 최대 연결 수 (`1..=200`) |
+| `rust-api` / `grpc-service` | `DB_MAX_CONNECTIONS` | `cores * 2` (`4..=32`) | PostgreSQL 커넥션 풀 최대 연결 수 (`1..=200`, 호스트 코어 수 기반 기본값 산출) |
+| `rust-api` / `grpc-service` | `DB_STATEMENT_TIMEOUT_MS` | `5000` | PostgreSQL 세션 쿼리 타임아웃 ms (`100..=60000`, 좀비 쿼리 차단) |
+| `rust-api` / `grpc-service` | `DB_SEARCH_MAX_CONCURRENCY` | `DB_MAX_CONNECTIONS / 2` | FTS `search()` 전용 Bulkhead 세마포어 상한 (`1..=DB_MAX_CONNECTIONS`) |
 | `grpc-service` | `GRPC_HOST` / `GRPC_PORT` | `0.0.0.0` / `50051` | gRPC 서버 바인딩 호스트 및 포트 |
 
 ### 요청 예시
@@ -192,8 +194,11 @@ curl http://localhost:8080/internal/probe
 │   ├── store-postgres/                 # [Postgres Adapter] sqlx 0.8 + jiff-sqlx + GIN FTS + Keyset
 │   │   ├── build.rs
 │   │   ├── migrations/
-│   │   │   └── 0001_create_items.sql   # items 테이블 + tsvector GIN + Keyset 인덱스
-│   │   └── src/lib.rs                  # PostgresPoolConfig, PostgresItemRepository
+│   │   │   ├── 0001_create_items.sql   # items 테이블 + tsvector GIN + Keyset 인덱스
+│   │   │   └── 0002_tune_fts_storage.sql # search_tsv STORAGE MAIN + LZ4 TOAST 압축 튜닝
+│   │   └── src/
+│   │       ├── lib.rs                  # PostgresPoolConfig, PostgresItemRepository (Bulkhead/Timeout)
+│   │       └── testing.rs              # 패턴 A 테스트별 임시 스키마 격리 하네스 (`test-utils`)
 │   └── grpc-service/                   # [gRPC Adapter] tonic HTTP/2 + Protobuf 서버
 │       ├── build.rs
 │       ├── proto/items.proto
