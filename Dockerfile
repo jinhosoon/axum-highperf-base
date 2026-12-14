@@ -10,13 +10,15 @@ COPY Cargo.toml Cargo.lock* ./
 COPY crates/domain/Cargo.toml ./crates/domain/Cargo.toml
 COPY crates/store-postgres/Cargo.toml ./crates/store-postgres/Cargo.toml
 COPY crates/grpc-service/Cargo.toml ./crates/grpc-service/Cargo.toml
-RUN mkdir -p src crates/domain/src crates/store-postgres/src crates/grpc-service/src && \
+COPY crates/test-support/Cargo.toml ./crates/test-support/Cargo.toml
+RUN mkdir -p src crates/domain/src crates/store-postgres/src crates/grpc-service/src crates/test-support/src && \
     echo "" > src/lib.rs && \
     echo "fn main() {}" > src/main.rs && \
     echo "" > crates/domain/src/lib.rs && \
     echo "" > crates/store-postgres/src/lib.rs && \
     echo "" > crates/grpc-service/src/lib.rs && \
     echo "fn main() {}" > crates/grpc-service/src/main.rs && \
+    echo "" > crates/test-support/src/lib.rs && \
     cargo build --release -p rust-api && \
     rm -rf src crates/domain/src crates/store-postgres/src
 

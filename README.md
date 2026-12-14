@@ -186,24 +186,27 @@ curl http://localhost:8080/internal/probe
 │       └── error.rs                    # `HttpError(AppError)` Orphan-Rule-safe IntoResponse 변환
 ├── crates/
 │   ├── domain/                         # [Core Domain] 외부 웹/DB 프레임워크 의존성 Zero
-│   │   └── src/
-│   │       ├── lib.rs
-│   │       ├── model.rs                # Newtype, PageCursor/PageQuery/ItemPage, Item, ScoredItem
-│   │       ├── error.rs                # thiserror 기반 AppError
-│   │       └── port.rs                 # ItemRepository 저장소 계약
+│   │   ├── src/
+│   │   │   ├── lib.rs
+│   │   │   ├── model.rs                # Newtype, PageCursor/PageQuery/ItemPage, Item, ScoredItem
+│   │   │   ├── error.rs                # thiserror 기반 AppError
+│   │   │   └── port.rs                 # ItemRepository 저장소 계약
+│   │   └── tests/                      # 도메인 모델·페이지 커서 단위 테스트
 │   ├── store-postgres/                 # [Postgres Adapter] sqlx 0.8 + jiff-sqlx + GIN FTS + Keyset
 │   │   ├── build.rs
 │   │   ├── migrations/
 │   │   │   ├── 0001_create_items.sql   # items 테이블 + tsvector GIN + Keyset 인덱스
 │   │   │   └── 0002_tune_fts_storage.sql # search_tsv STORAGE MAIN + LZ4 TOAST 압축 튜닝
-│   │   └── src/
-│   │       ├── lib.rs                  # PostgresPoolConfig, PostgresItemRepository (Bulkhead/Timeout)
-│   │       └── testing.rs              # 패턴 A 테스트별 임시 스키마 격리 하네스 (`test-utils`)
-│   └── grpc-service/                   # [gRPC Adapter] tonic HTTP/2 + Protobuf 서버
-│       ├── build.rs
-│       ├── proto/items.proto
-│       └── src/{lib.rs,main.rs}
-├── tests/
+│   │   ├── src/
+│   │   │   └── lib.rs                  # PostgresPoolConfig, PostgresItemRepository (순수 프로덕션 코드)
+│   │   └── tests/                      # PostgreSQL 설정·DDL·격리 라이브 테스트
+│   ├── grpc-service/                   # [gRPC Adapter] tonic HTTP/2 + Protobuf 서버
+│   │   ├── build.rs
+│   │   ├── proto/items.proto
+│   │   ├── src/{lib.rs,main.rs}
+│   │   └── tests/                      # gRPC Unary/Streaming 및 REST↔gRPC 공유 스토리지 테스트
+│   └── test-support/                   # [dev-dependencies 전용] DB 스키마 격리 하네스·공용 arXiv 픽스처
+├── tests/                              # 워크스페이스 통합·설정·프로브·인메모리 저장소 테스트 (`internal/` 포함)
 │   └── integration_test.rs             # REST, API Key 인증, Keyset 페이징, RIF Shedding 통합 테스트
 ├── docker-compose.yml                  # 로컬 PostgreSQL 16 서비스 정의
 ├── flake.nix                           # Nix Flakes 재현 가능 개발/빌드 환경 (`flake.lock` 포함)

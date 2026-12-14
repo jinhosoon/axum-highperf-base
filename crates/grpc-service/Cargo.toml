@@ -17,4 +17,4 @@ tokio-stream = { version = "0.1", features = ["net"] }
 tonic-prost-build = "0.14"
 
 [dev-dependencies]
-store-postgres = { path = "../store-postgres", features = ["test-utils"] }
+test-support = { path = "../test-support", features = ["postgres"] }

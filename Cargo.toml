@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/domain", "crates/store-postgres", "crates/grpc-service"]
+members = [".", "crates/domain", "crates/store-postgres", "crates/grpc-service", "crates/test-support"]
 resolver = "2"
 
 [workspace.dependencies]
@@ -36,6 +36,7 @@ jiff = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+test-support = { path = "crates/test-support", default-features = false }
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }
 

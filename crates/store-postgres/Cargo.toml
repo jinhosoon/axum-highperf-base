@@ -3,9 +3,6 @@ name = "store-postgres"
 version = "0.1.0"
 edition = "2021"
 
-[features]
-test-utils = []
-
 [dependencies]
 domain = { path = "../domain" }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "postgres", "uuid", "migrate", "macros"] }
@@ -14,3 +11,6 @@ jiff.workspace = true
 tokio.workspace = true
 uuid.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+test-support = { path = "../test-support", features = ["postgres"] }
