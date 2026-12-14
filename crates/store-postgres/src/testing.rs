@@ -1,6 +1,7 @@
 use std::future::Future;
+use std::sync::{Arc, Mutex};
 
-use sqlx::postgres::PgPoolOptions;
+use sqlx::{postgres::PgPoolOptions, PgPool};
 use uuid::Uuid;
 
 use crate::{PostgresItemRepository, PostgresPoolConfig};
@@ -30,11 +31,9 @@ pub fn append_search_path_to_url(base_url: &str, schema: &str) -> String {
     url
 }
 
-/// 테스트마다 고유 스키마(`test_<uuid>`)를 생성·마이그레이션하고,
-/// 본문에서 패닉이 발생하더라도 반드시 `DROP SCHEMA ... CASCADE`로 정리합니다.
-pub async fn with_isolated_postgres<F, Fut>(test_fn: F)
+async fn run_in_isolated_schema<F, Fut>(body: F)
 where
-    F: FnOnce(IsolatedPostgres) -> Fut + Send + 'static,
+    F: FnOnce(String, String, Arc<Mutex<Vec<PgPool>>>) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
     let base_url =
@@ -54,40 +53,20 @@ where
         .expect("create isolated test schema");
 
     let isolated_url = append_search_path_to_url(&base_url, &schema);
-    let setup = async {
-        let repo = PostgresItemRepository::connect(
-            &isolated_url,
-            PostgresPoolConfig::with_max_connections(4),
-        )
-        .await
-        .expect("connect repository inside isolated schema");
-        repo.migrate()
-            .await
-            .expect("apply migrations inside isolated schema");
-
-        let active_schema: String = sqlx::query_scalar("SELECT current_schema()")
-            .fetch_one(repo.pool())
-            .await
-            .expect("verify active search_path schema");
-        assert_eq!(
-            active_schema, schema,
-            "isolated connection did not bind to dedicated test schema"
-        );
-        repo
-    }
+    let opened_pools: Arc<Mutex<Vec<PgPool>>> = Arc::new(Mutex::new(Vec::new()));
+    let join = tokio::spawn(body(
+        schema.clone(),
+        isolated_url,
+        Arc::clone(&opened_pools),
+    ))
     .await;
 
-    let test_pool = setup.pool().clone();
-    let ctx = IsolatedPostgres {
-        schema_name: schema.clone(),
-        database_url: isolated_url,
-        repo: setup,
-    };
+    // 셋업·마이그레이션·본문 어느 단계에서 패닉이 발생하더라도 열린 풀을 모두 닫고 임시 스키마를 무조건 회수
+    let pools = std::mem::take(&mut *opened_pools.lock().unwrap_or_else(|e| e.into_inner()));
+    for pool in pools {
+        pool.close().await;
+    }
 
-    let join = tokio::spawn(test_fn(ctx)).await;
-
-    // 테스트가 패닉하더라도 풀 커넥션을 먼저 닫고 임시 스키마를 무조건 회수
-    test_pool.close().await;
     let drop_sql = format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#);
     let drop_res = sqlx::query(&drop_sql).execute(&admin_pool).await;
     admin_pool.close().await;
@@ -99,4 +78,69 @@ where
         }
         panic!("isolated test task failed unexpectedly: {err}");
     }
+}
+
+/// 커스텀 풀 설정(Bulkhead, `statement_timeout` 등)으로 격리된 스키마 테스트를 실행합니다.
+///
+/// SQLx `MIGRATOR.run()`은 DB 전역 `pg_advisory_lock`을 잡으므로, 짧은 `statement_timeout`을
+/// 검증하는 테스트에서도 병렬 마이그레이션 대기로 57014가 나지 않도록 부트스트랩 풀(5s)로 먼저 스키마를 초기화합니다.
+pub async fn with_isolated_postgres_with_config<F, Fut>(
+    pool_config: PostgresPoolConfig,
+    test_fn: F,
+) where
+    F: FnOnce(IsolatedPostgres) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    run_in_isolated_schema(move |schema, isolated_url, opened_pools| async move {
+        let mut setup_cfg = PostgresPoolConfig::with_max_connections(1);
+        setup_cfg.min_connections = 1;
+        let setup_repo = PostgresItemRepository::connect(&isolated_url, setup_cfg)
+            .await
+            .expect("connect migration pool inside isolated schema");
+        opened_pools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(setup_repo.pool().clone());
+
+        setup_repo
+            .migrate()
+            .await
+            .expect("apply migrations inside isolated schema");
+        setup_repo.pool().close().await;
+
+        let repo = PostgresItemRepository::connect(&isolated_url, pool_config)
+            .await
+            .expect("connect repository inside isolated schema");
+        opened_pools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(repo.pool().clone());
+
+        let active_schema: String = sqlx::query_scalar("SELECT current_schema()")
+            .fetch_one(repo.pool())
+            .await
+            .expect("verify active search_path schema");
+        assert_eq!(
+            active_schema, schema,
+            "isolated connection did not bind to dedicated test schema"
+        );
+
+        let ctx = IsolatedPostgres {
+            schema_name: schema,
+            database_url: isolated_url,
+            repo,
+        };
+        test_fn(ctx).await;
+    })
+    .await;
+}
+
+/// 테스트마다 고유 스키마(`test_<uuid>`)를 생성·마이그레이션하고,
+/// 셋업·마이그레이션·본문 중 어디서 패닉이 발생하더라도 반드시 `DROP SCHEMA ... CASCADE`로 정리합니다.
+pub async fn with_isolated_postgres<F, Fut>(test_fn: F)
+where
+    F: FnOnce(IsolatedPostgres) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    with_isolated_postgres_with_config(PostgresPoolConfig::with_max_connections(4), test_fn).await;
 }

@@ -357,15 +357,6 @@ impl InMemoryItemRepository {
 }
 
 impl ItemRepository for InMemoryItemRepository {
-    async fn find_all(&self) -> Result<Vec<Arc<Item>>, AppError> {
-        let mut items = Vec::with_capacity(self.len());
-        for shard in self.shards.iter() {
-            let guard = shard.read().await;
-            items.extend(guard.values().map(Arc::clone));
-        }
-        Ok(items)
-    }
-
     async fn find_page(&self, query: PageQuery) -> Result<ItemPage, AppError> {
         let candidate_ids = {
             let idx = self.index.read().await;
@@ -574,7 +565,12 @@ mod tests {
         drop(idx_guard);
 
         assert_eq!(repo.len(), 0);
-        assert!(repo.find_all().await.unwrap().is_empty());
+        let page = repo
+            .find_page(PageQuery::try_new(Some(10), None).unwrap())
+            .await
+            .unwrap();
+        assert!(page.items.is_empty());
+        assert!(!page.has_more);
         assert!(repo
             .search(SearchQuery::try_new("cancelled", Some(5)).unwrap())
             .await

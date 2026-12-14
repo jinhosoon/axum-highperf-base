@@ -71,14 +71,6 @@ impl ItemRepo {
         }
     }
 
-    pub async fn find_all(&self) -> Result<Vec<Arc<Item>>, AppError> {
-        match self {
-            Self::Memory(repo) => repo.find_all().await,
-            #[cfg(feature = "postgres")]
-            Self::Postgres(repo) => repo.find_all().await,
-        }
-    }
-
     pub async fn find_page(&self, query: PageQuery) -> Result<ItemPage, AppError> {
         match self {
             Self::Memory(repo) => repo.find_page(query).await,

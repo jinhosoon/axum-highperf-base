@@ -13,8 +13,6 @@ use crate::{
 /// 애플리케이션 내부 배선에서는 제네릭(`<R>`) 전염을 없애기 위해
 /// `store::ItemRepo` 닫힌 `enum` 다형성으로 정적 디스패치합니다.
 pub trait ItemRepository: Clone + Send + Sync + 'static {
-    fn find_all(&self) -> impl Future<Output = Result<Vec<Arc<Item>>, AppError>> + Send;
-
     fn find_page(
         &self,
         query: PageQuery,

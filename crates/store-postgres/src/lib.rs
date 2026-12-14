@@ -194,23 +194,6 @@ fn map_db_error(err: sqlx::Error) -> AppError {
 }
 
 impl ItemRepository for PostgresItemRepository {
-    async fn find_all(&self) -> Result<Vec<Arc<Item>>, AppError> {
-        let rows = sqlx::query(
-            "SELECT id, name, description, created_at \
-             FROM items \
-             ORDER BY created_at DESC, id DESC",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(map_db_error)?;
-
-        let mut items = Vec::with_capacity(rows.len());
-        for row in &rows {
-            items.push(Arc::new(row_to_item(row)?));
-        }
-        Ok(items)
-    }
-
     async fn find_page(&self, query: PageQuery) -> Result<ItemPage, AppError> {
         let fetch_limit = i64::try_from(query.limit() + 1)
             .map_err(|_| AppError::BadRequest("Page limit out of range".to_string()))?;
@@ -530,8 +513,12 @@ mod tests {
         testing::with_isolated_postgres(|ctx| async move {
             let repo = &ctx.repo;
             repo.health_check().await.expect("health check passes");
+            let initial = repo
+                .find_page(PageQuery::try_new(Some(10), None).unwrap())
+                .await
+                .expect("initial find_page");
             assert!(
-                repo.find_all().await.expect("initial find_all").is_empty(),
+                initial.items.is_empty() && !initial.has_more,
                 "isolated schema must start empty regardless of public.items rows"
             );
 
@@ -547,7 +534,12 @@ mod tests {
                 created_ids.push(item.id);
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            assert_eq!(repo.find_all().await.expect("find_all 5").len(), 5);
+            let seeded = repo
+                .find_page(PageQuery::try_new(Some(10), None).unwrap())
+                .await
+                .expect("find_page 5");
+            assert_eq!(seeded.items.len(), 5);
+            assert!(!seeded.has_more);
 
             let first = repo
                 .find_by_id(created_ids[0])
@@ -636,7 +628,11 @@ mod tests {
                     AppError::NotFound(format!("Item with id '{}' not found", id))
                 );
             }
-            assert!(repo.find_all().await.expect("final empty").is_empty());
+            let final_page = repo
+                .find_page(PageQuery::try_new(Some(10), None).unwrap())
+                .await
+                .expect("final empty page");
+            assert!(final_page.items.is_empty() && !final_page.has_more);
         })
         .await;
     }
@@ -690,5 +686,95 @@ mod tests {
             remaining, 0,
             "isolated schema must be dropped even when the test panics"
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live PostgreSQL instance configured via DATABASE_URL"]
+    async fn live_postgres_search_bulkhead_returns_too_many_requests_when_saturated() {
+        let mut cfg = PostgresPoolConfig::with_max_connections(2);
+        cfg.min_connections = 1;
+        cfg.search_max_concurrency = 1;
+        cfg.acquire_timeout = Duration::from_millis(500);
+
+        testing::with_isolated_postgres_with_config(cfg, |ctx| async move {
+            let repo = &ctx.repo;
+            let (title, content) = REAL_ARXIV_PAPERS[2];
+            repo.create(CreateItem {
+                title: title.to_string(),
+                content: content.to_string(),
+            })
+            .await
+            .expect("seed real arxiv paper for bulkhead test");
+
+            let held_permit = repo
+                .search_semaphore
+                .acquire()
+                .await
+                .expect("acquire sole search bulkhead permit");
+
+            let err = repo
+                .search(SearchQuery::try_new("quantum", Some(10)).unwrap())
+                .await
+                .expect_err("saturated search bulkhead must fail fast with TooManyRequests");
+            match err {
+                AppError::TooManyRequests(msg) => {
+                    assert!(
+                        msg.contains("Search concurrency limit reached"),
+                        "unexpected TooManyRequests message: {msg}"
+                    );
+                }
+                other => panic!("expected AppError::TooManyRequests, got {other:?}"),
+            }
+
+            // 검색 Bulkhead가 포화 상태여도 Keyset 페이지 조회는 영향을 받지 않아야 함
+            let page = repo
+                .find_page(PageQuery::try_new(Some(10), None).unwrap())
+                .await
+                .expect("keyset find_page must stay healthy while search bulkhead is saturated");
+            assert_eq!(page.items.len(), 1);
+            assert!(!page.has_more);
+
+            drop(held_permit);
+
+            let hits = repo
+                .search(SearchQuery::try_new("quantum", Some(10)).unwrap())
+                .await
+                .expect("search recovers immediately after bulkhead permit is released");
+            assert_eq!(hits.len(), 1);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live PostgreSQL instance configured via DATABASE_URL"]
+    async fn live_postgres_statement_timeout_maps_sqlstate_57014() {
+        let mut cfg = PostgresPoolConfig::with_max_connections(2);
+        cfg.min_connections = 1;
+        cfg.statement_timeout = Duration::from_millis(200);
+
+        testing::with_isolated_postgres_with_config(cfg, |ctx| async move {
+            let timeout_setting: String = sqlx::query_scalar("SHOW statement_timeout")
+                .fetch_one(ctx.repo.pool())
+                .await
+                .expect("read session statement_timeout");
+            assert_eq!(timeout_setting, "200ms");
+
+            let err = sqlx::query("SELECT pg_sleep(0.6)")
+                .execute(ctx.repo.pool())
+                .await
+                .map(|_| ())
+                .map_err(map_db_error)
+                .expect_err("pg_sleep exceeding statement_timeout must be cancelled with 57014");
+            assert_eq!(
+                err,
+                AppError::Internal("Database query timed out".to_string())
+            );
+
+            ctx.repo
+                .health_check()
+                .await
+                .expect("pool remains healthy after statement_timeout cancellation");
+        })
+        .await;
     }
 }

@@ -194,20 +194,27 @@ mod tests {
     use pb::item_service_client::ItemServiceClient;
     use tonic::Code;
 
-    async fn connect_test_client() -> (ItemServiceClient<tonic::transport::Channel>, JoinHandle<()>)
-    {
+    struct AbortOnDrop(JoinHandle<()>);
+
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    async fn connect_test_client() -> (ItemServiceClient<tonic::transport::Channel>, AbortOnDrop) {
         let (addr, handle) = spawn_grpc_server(ItemRepo::in_memory())
             .await
             .expect("gRPC server binds");
         let client = ItemServiceClient::connect(format!("http://{addr}"))
             .await
             .expect("gRPC client connects");
-        (client, handle)
+        (client, AbortOnDrop(handle))
     }
 
     #[tokio::test]
     async fn grpc_unary_crud_and_not_found_work() {
-        let (mut client, server) = connect_test_client().await;
+        let (mut client, _server) = connect_test_client().await;
 
         let created = client
             .create_item(pb::CreateItemRequest {
@@ -243,13 +250,11 @@ mod tests {
             .await
             .expect_err("deleted item returns NotFound");
         assert_eq!(err.code(), Code::NotFound);
-
-        server.abort();
     }
 
     #[tokio::test]
     async fn grpc_validation_errors_map_to_invalid_argument() {
-        let (mut client, server) = connect_test_client().await;
+        let (mut client, _server) = connect_test_client().await;
 
         let empty_title_err = client
             .create_item(pb::CreateItemRequest {
@@ -267,13 +272,11 @@ mod tests {
             .await
             .expect_err("malformed UUID rejected");
         assert_eq!(bad_uuid_err.code(), Code::InvalidArgument);
-
-        server.abort();
     }
 
     #[tokio::test]
     async fn grpc_bm25_server_streaming_returns_ranked_results() {
-        let (mut client, server) = connect_test_client().await;
+        let (mut client, _server) = connect_test_client().await;
 
         let docs = [
             (
@@ -318,8 +321,6 @@ mod tests {
         let top_title = hits[0].item.as_ref().expect("item field present").title.as_str();
         assert_eq!(top_title, "Autonomous Science gRPC BM25 Engine");
         assert!(hits[0].score > hits[1].score);
-
-        server.abort();
     }
 
     #[tokio::test]
@@ -348,7 +349,11 @@ mod tests {
                 .expect("grpc_repo connects to isolated postgres schema");
             assert_eq!(rest_repo.backend_name(), "PostgreSQL");
             assert_eq!(grpc_repo.backend_name(), "PostgreSQL");
-            assert!(rest_repo.find_all().await.expect("initial empty").is_empty());
+            let initial_page = rest_repo
+                .find_page(rust_api::domain::model::PageQuery::try_new(Some(10), None).unwrap())
+                .await
+                .expect("initial empty");
+            assert!(initial_page.items.is_empty() && !initial_page.has_more);
 
             let title = "Calculation of prompt diphoton production cross sections at Tevatron and LHC energies";
             let content = "A fully differential calculation in perturbative quantum chromodynamics is presented for the production of massive photon pairs at hadron colliders. All next-to-leading order perturbative contributions from quark-antiquark, gluon-(anti)quark, and gluon-gluon subprocesses are included, as well as all-orders resummation of initial-state gluon radiation valid at next-to-next-to-leading logarithmic accuracy. The region of phase space is specified in which the calculation is most reliable. Good agreement is demonstrated with data from the Fermilab Tevatron, and predictions are made for more detailed tests with CDF and DO data. Predictions are shown for distributions of diphoton pairs produced at the energy of the Large Hadron Collider (LHC). Distributions of the diphoton pairs from the decay of a Higgs boson are contrasted with those produced from QCD processes at the LHC, showing that enhanced sensitivity to the signal can be obtained with judicious selection of events.";
@@ -360,11 +365,17 @@ mod tests {
                 })
                 .await
                 .expect("REST repo creates real arXiv item in PostgreSQL");
-            assert_eq!(rest_repo.find_all().await.expect("one row created").len(), 1);
+            let seeded_page = rest_repo
+                .find_page(rust_api::domain::model::PageQuery::try_new(Some(10), None).unwrap())
+                .await
+                .expect("one row created");
+            assert_eq!(seeded_page.items.len(), 1);
+            assert!(!seeded_page.has_more);
 
-            let (addr, server) = spawn_grpc_server(grpc_repo)
+            let (addr, server_handle) = spawn_grpc_server(grpc_repo)
                 .await
                 .expect("gRPC server binds");
+            let _server = AbortOnDrop(server_handle);
             let mut client = ItemServiceClient::connect(format!("http://{addr}"))
                 .await
                 .expect("gRPC client connects");
@@ -400,7 +411,11 @@ mod tests {
                 .delete(created.id)
                 .await
                 .expect("REST repo deletes item from PostgreSQL");
-            assert!(rest_repo.find_all().await.expect("empty after delete").is_empty());
+            let empty_page = rest_repo
+                .find_page(rust_api::domain::model::PageQuery::try_new(Some(10), None).unwrap())
+                .await
+                .expect("empty after delete");
+            assert!(empty_page.items.is_empty() && !empty_page.has_more);
 
             let missing_err = client
                 .get_item(pb::GetItemRequest {
@@ -409,8 +424,6 @@ mod tests {
                 .await
                 .expect_err("gRPC GetItem sees deletion from REST adapter");
             assert_eq!(missing_err.code(), Code::NotFound);
-
-            server.abort();
         })
         .await;
     }
