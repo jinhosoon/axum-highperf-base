@@ -87,3 +87,64 @@ async fn live_postgres_search_bulkhead_returns_too_many_requests_when_saturated(
     })
     .await;
 }
+
+#[tokio::test]
+#[ignore = "requires live PostgreSQL instance configured via DATABASE_URL"]
+async fn live_postgres_map_db_error_handles_pg_constraint_sqlstates() {
+    with_isolated_schema(|schema| async move {
+        let mut setup_cfg = PostgresPoolConfig::with_max_connections(1);
+        setup_cfg.min_connections = 1;
+        let setup_repo = PostgresItemRepository::connect(&schema.database_url, setup_cfg)
+            .await
+            .expect("connect migration pool inside isolated schema");
+        schema.register_pool(setup_repo.pool().clone());
+        setup_repo.migrate().await.expect("apply migrations");
+        setup_repo.pool().close().await;
+
+        let mut cfg = PostgresPoolConfig::with_max_connections(1);
+        cfg.min_connections = 1;
+        let repo = PostgresItemRepository::connect(&schema.database_url, cfg)
+            .await
+            .expect("connect isolated repo for constraint mapping test");
+        schema.register_pool(repo.pool().clone());
+
+        let seeded = repo
+            .create(CreateItem {
+                title: REAL_ARXIV_PAPERS[0].0.to_string(),
+                content: REAL_ARXIV_PAPERS[0].1.to_string(),
+            })
+            .await
+            .expect("seed item");
+
+        // SQLSTATE 23505 (unique_violation)
+        let dup_err = sqlx::query("INSERT INTO items (id, name, description) VALUES ($1, $2, $3)")
+            .bind(seeded.id)
+            .bind(REAL_ARXIV_PAPERS[0].0)
+            .bind(REAL_ARXIV_PAPERS[0].1)
+            .execute(repo.pool())
+            .await
+            .map(|_| ())
+            .map_err(map_db_error)
+            .expect_err("duplicate PK must trigger 23505");
+        assert_eq!(
+            dup_err,
+            AppError::BadRequest("Item already exists".to_string())
+        );
+
+        // SQLSTATE 23502 (not_null_violation)
+        let null_err =
+            sqlx::query("INSERT INTO items (id, name, description) VALUES ($1, NULL, $2)")
+                .bind(Uuid::new_v4())
+                .bind(REAL_ARXIV_PAPERS[1].1)
+                .execute(repo.pool())
+                .await
+                .map(|_| ())
+                .map_err(map_db_error)
+                .expect_err("NULL name must trigger 23502");
+        assert_eq!(
+            null_err,
+            AppError::BadRequest("Invalid database input (23502)".to_string())
+        );
+    })
+    .await;
+}

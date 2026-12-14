@@ -1,9 +1,18 @@
-use grpc_service::{pb, pb::item_service_client::ItemServiceClient, spawn_grpc_server};
+use std::net::TcpListener as StdTcpListener;
+
+use grpc_service::{
+    app_error_to_status, pb, pb::item_service_client::ItemServiceClient, serve_grpc,
+    spawn_grpc_server,
+};
 use rust_api::{
-    domain::model::{CreateItem, PageQuery},
+    domain::{
+        error::AppError,
+        model::{CreateItem, PageQuery, UpdateItem},
+    },
     AppConfig, ItemRepo,
 };
 use test_support::{fixtures::REAL_ARXIV_PAPERS, postgres::with_isolated_schema};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tonic::Code;
 
@@ -63,6 +72,14 @@ async fn grpc_unary_crud_and_not_found_work() {
         .await
         .expect_err("deleted item returns NotFound");
     assert_eq!(err.code(), Code::NotFound);
+
+    let delete_missing_err = client
+        .delete_item(pb::DeleteItemRequest {
+            id: "00000000-0000-0000-0000-000000000000".to_string(),
+        })
+        .await
+        .expect_err("deleting nonexistent item returns NotFound");
+    assert_eq!(delete_missing_err.code(), Code::NotFound);
 }
 
 #[tokio::test]
@@ -134,6 +151,76 @@ async fn grpc_bm25_server_streaming_returns_ranked_results() {
     let top_title = hits[0].item.as_ref().expect("item field present").title.as_str();
     assert_eq!(top_title, "Autonomous Science gRPC BM25 Engine");
     assert!(hits[0].score > hits[1].score);
+
+    let empty_q_err = client
+        .search_items_stream(pb::SearchItemsRequest {
+            query: "   ".to_string(),
+            limit: 5,
+        })
+        .await
+        .expect_err("empty search query returns InvalidArgument");
+    assert_eq!(empty_q_err.code(), Code::InvalidArgument);
+}
+
+#[test]
+fn app_error_to_status_maps_all_variants_and_masks_internal() {
+    assert_eq!(
+        app_error_to_status(AppError::BadRequest("bad".into())).code(),
+        Code::InvalidArgument
+    );
+    assert_eq!(
+        app_error_to_status(AppError::NotFound("missing".into())).code(),
+        Code::NotFound
+    );
+    assert_eq!(
+        app_error_to_status(AppError::Unauthorized("unauth".into())).code(),
+        Code::Unauthenticated
+    );
+    assert_eq!(
+        app_error_to_status(AppError::TooManyRequests("busy".into())).code(),
+        Code::ResourceExhausted
+    );
+    let internal = app_error_to_status(AppError::Internal("db secret leaked".into()));
+    assert_eq!(internal.code(), Code::Internal);
+    assert_eq!(internal.message(), "Internal server error");
+}
+
+#[tokio::test]
+async fn serve_grpc_handles_requests_and_graceful_shutdown() {
+    let probe_listener = StdTcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let addr = probe_listener.local_addr().unwrap();
+    drop(probe_listener);
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_handle = tokio::spawn(async move {
+        serve_grpc(addr, ItemRepo::in_memory(), async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+        .expect("serve_grpc exits cleanly on shutdown");
+    });
+
+    let mut client = None;
+    for _ in 0..20 {
+        if let Ok(c) = ItemServiceClient::connect(format!("http://{addr}")).await {
+            client = Some(c);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    let mut client = client.expect("connect to serve_grpc endpoint");
+    let created = client
+        .create_item(pb::CreateItemRequest {
+            title: REAL_ARXIV_PAPERS[4].0.to_string(),
+            content: REAL_ARXIV_PAPERS[4].1.to_string(),
+        })
+        .await
+        .expect("create over serve_grpc succeeds")
+        .into_inner();
+    assert_eq!(created.title, REAL_ARXIV_PAPERS[4].0);
+
+    let _ = shutdown_tx.send(());
+    server_handle.await.expect("serve_grpc task joins cleanly");
 }
 
 #[tokio::test]
@@ -199,15 +286,27 @@ async fn live_postgres_rest_to_grpc_shared_storage_roundtrip() {
             .await
             .expect("gRPC client connects");
 
+        let updated = rest_repo
+            .update(
+                created.id,
+                UpdateItem {
+                    title: Some(format!("{} (v2)", title)),
+                    content: None,
+                },
+            )
+            .await
+            .expect("REST repo updates item in PostgreSQL");
+        assert!(updated.title.ends_with("(v2)"));
+
         let fetched = client
             .get_item(pb::GetItemRequest {
                 id: created.id.to_string(),
             })
             .await
-            .expect("gRPC GetItem sees item created via REST adapter")
+            .expect("gRPC GetItem sees item updated via REST adapter")
             .into_inner();
         assert_eq!(fetched.id, created.id.to_string());
-        assert_eq!(fetched.title, title);
+        assert_eq!(fetched.title, updated.title.as_str());
         assert_eq!(fetched.content, content);
 
         let mut stream = client

@@ -2,10 +2,11 @@ use std::collections::HashSet;
 
 use rust_api::{
     domain::{
+        error::AppError,
         model::{CreateItem, PageQuery, SearchQuery, UpdateItem},
         port::ItemRepository,
     },
-    InMemoryItemRepository,
+    AppConfig, InMemoryItemRepository, ItemRepo,
 };
 use test_support::fixtures::REAL_ARXIV_PAPERS;
 use uuid::Uuid;
@@ -190,4 +191,88 @@ async fn topk_heap_matches_full_sort_ranking_on_real_arxiv_papers() {
     assert_eq!(top2_multi.len(), 2);
     assert_eq!(top2_multi[0].item.id, full_multi[0].item.id);
     assert_eq!(top2_multi[1].item.id, full_multi[1].item.id);
+}
+
+#[tokio::test]
+async fn in_memory_and_item_repo_cover_capacity_empty_update_and_conversions() {
+    let default_repo = InMemoryItemRepository::default();
+    assert!(default_repo.is_empty());
+
+    // 저장 상한(with_max_items) 초과 시 TooManyRequests 반환
+    let capped = InMemoryItemRepository::with_max_items(2);
+    for (title, content) in &REAL_ARXIV_PAPERS[..2] {
+        capped
+            .create(CreateItem {
+                title: (*title).to_string(),
+                content: (*content).to_string(),
+            })
+            .await
+            .unwrap();
+    }
+    assert!(!capped.is_empty());
+    let overflow = capped
+        .create(CreateItem {
+            title: REAL_ARXIV_PAPERS[2].0.to_string(),
+            content: REAL_ARXIV_PAPERS[2].1.to_string(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(overflow, AppError::TooManyRequests(_)));
+
+    // 미존재 ID update/delete -> NotFound, 불용어/미매칭 검색 -> 빈 결과
+    assert!(matches!(
+        capped
+            .update(
+                Uuid::new_v4(),
+                UpdateItem {
+                    title: Some("x".to_string()),
+                    content: None
+                }
+            )
+            .await,
+        Err(AppError::NotFound(_))
+    ));
+    assert!(matches!(
+        capped.delete(Uuid::new_v4()).await,
+        Err(AppError::NotFound(_))
+    ));
+    assert!(capped
+        .search(SearchQuery::try_new("...", Some(5)).unwrap())
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(capped
+        .search(SearchQuery::try_new("unmatchedtokenxyz", Some(5)).unwrap())
+        .await
+        .unwrap()
+        .is_empty());
+
+    // ItemRepo::from_config(None -> InMemory), in_memory_with_max_items, From<InMemoryItemRepository> 검증
+    let mut cfg = AppConfig::from_env();
+    cfg.database_url = None;
+    cfg.max_in_memory_items = 10;
+    let from_cfg = ItemRepo::from_config(&cfg).await.unwrap();
+    assert_eq!(from_cfg.backend_name(), "InMemory");
+
+    let wrapped = ItemRepo::from(InMemoryItemRepository::new());
+    let bounded_repo = ItemRepo::in_memory_with_max_items(5);
+    assert_eq!(wrapped.backend_name(), "InMemory");
+    let created = bounded_repo
+        .create(CreateItem {
+            title: REAL_ARXIV_PAPERS[4].0.to_string(),
+            content: REAL_ARXIV_PAPERS[4].1.to_string(),
+        })
+        .await
+        .unwrap();
+    let updated = bounded_repo
+        .update(
+            created.id,
+            UpdateItem {
+                title: None,
+                content: Some(REAL_ARXIV_PAPERS[0].1.to_string()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.content.as_str(), REAL_ARXIV_PAPERS[0].1);
 }

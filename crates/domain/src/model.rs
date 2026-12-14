@@ -280,13 +280,16 @@ impl Item {
         })
     }
 
-    /// 도메인 규칙을 검증하며 아이템 필드 부분 수정
+    /// 도메인 규칙을 검증하며 아이템 필드 부분 수정 (원자성 보장: 두 필드를 모두 검증한 뒤에만 반영)
     pub fn apply_update(&mut self, input: UpdateItem) -> Result<(), AppError> {
-        if let Some(raw_title) = input.title {
-            self.title = ItemTitle::try_new(&raw_title)?;
+        let next_title = input.title.as_deref().map(ItemTitle::try_new).transpose()?;
+        let next_content = input.content.map(ItemContent::try_new).transpose()?;
+
+        if let Some(title) = next_title {
+            self.title = title;
         }
-        if let Some(raw_content) = input.content {
-            self.content = ItemContent::try_new(raw_content)?;
+        if let Some(content) = next_content {
+            self.content = content;
         }
         Ok(())
     }

@@ -1,6 +1,15 @@
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::thread;
 use std::time::Duration;
 
-use rust_api::{AppConfig, LoadTracker};
+use axum::{http::StatusCode, response::IntoResponse};
+use http_body_util::BodyExt;
+use rust_api::{
+    domain::error::AppError,
+    http::error::HttpError,
+    run_healthcheck, AppConfig, LoadTracker,
+};
 
 #[test]
 fn parse_max_concurrency_handles_bounds() {
@@ -100,4 +109,92 @@ fn load_tracker_sheds_above_max_rif() {
         .try_acquire()
         .expect("slot freed after dropping guard");
     assert_eq!(tracker.snapshot().rif, 2);
+}
+
+#[test]
+fn app_config_from_env_and_bind_addr_return_bounded_defaults() {
+    let cfg = AppConfig::from_env();
+    assert!(!cfg.host.is_empty());
+    assert!(cfg.port > 0);
+    assert!(cfg.max_concurrency >= 1);
+    assert!(cfg.max_in_memory_items >= 1);
+    assert!((4..=200).contains(&cfg.db_max_connections));
+    assert!((100..=60_000).contains(&cfg.db_statement_timeout_ms));
+    assert!((1..=cfg.db_max_connections).contains(&cfg.db_search_max_concurrency));
+    assert_eq!(cfg.bind_addr(), format!("{}:{}", cfg.host, cfg.port));
+}
+
+#[test]
+fn healthcheck_returns_false_for_closed_eof_and_non_200_ports() {
+    // 1. 닫힌 포트
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = listener.local_addr().unwrap().port();
+    drop(listener);
+    assert!(!run_healthcheck(closed_port));
+
+    // 2. HTTP 503 응답 서버
+    let err_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let err_port = err_listener.local_addr().unwrap().port();
+    let err_handle = thread::spawn(move || {
+        if let Ok((mut stream, _)) = err_listener.accept() {
+            let mut buf = [0u8; 256];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
+    assert!(!run_healthcheck(err_port));
+    err_handle.join().unwrap();
+
+    // 3. 응답 없이 즉시 연결 종료(EOF)
+    let eof_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let eof_port = eof_listener.local_addr().unwrap().port();
+    let eof_handle = thread::spawn(move || {
+        if let Ok((stream, _)) = eof_listener.accept() {
+            drop(stream);
+        }
+    });
+    assert!(!run_healthcheck(eof_port));
+    eof_handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn http_error_maps_all_variants_and_masks_internal_details() {
+    let cases = [
+        (
+            AppError::NotFound("Item 1 missing".to_string()),
+            StatusCode::NOT_FOUND,
+            "Item 1 missing",
+        ),
+        (
+            AppError::BadRequest("Invalid field".to_string()),
+            StatusCode::BAD_REQUEST,
+            "Invalid field",
+        ),
+        (
+            AppError::Unauthorized("Missing key".to_string()),
+            StatusCode::UNAUTHORIZED,
+            "Missing key",
+        ),
+        (
+            AppError::TooManyRequests("Bulkhead full".to_string()),
+            StatusCode::TOO_MANY_REQUESTS,
+            "Bulkhead full",
+        ),
+        (
+            AppError::Internal("secret database password leak".to_string()),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal server error",
+        ),
+    ];
+
+    for (app_err, expected_status, expected_msg) in cases {
+        let res = HttpError::from(app_err).into_response();
+        assert_eq!(res.status(), expected_status);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["error"]["code"].as_u64().unwrap(), expected_status.as_u16() as u64);
+        assert_eq!(json["error"]["message"].as_str().unwrap(), expected_msg);
+    }
 }

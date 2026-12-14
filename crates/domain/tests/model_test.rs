@@ -4,8 +4,9 @@ use uuid::Uuid;
 use domain::{
     error::AppError,
     model::{
-        CreateItem, Item, PageCursor, PageQuery, SearchQuery, DEFAULT_PAGE_LIMIT,
-        DEFAULT_SEARCH_LIMIT, MAX_PAGE_LIMIT, MAX_SEARCH_LIMIT, MAX_TITLE_LEN,
+        CreateItem, Item, ItemContent, ItemTitle, PageCursor, PageQuery, SearchQuery, UpdateItem,
+        DEFAULT_PAGE_LIMIT, DEFAULT_SEARCH_LIMIT, MAX_CONTENT_LEN, MAX_PAGE_LIMIT, MAX_QUERY_LEN,
+        MAX_SEARCH_LIMIT, MAX_TITLE_LEN,
     },
 };
 
@@ -95,4 +96,49 @@ fn page_query_validates_limit_bounds() {
         PageQuery::try_new(Some(10), Some("bad-cursor")),
         Err(AppError::BadRequest(_))
     ));
+}
+
+#[test]
+fn domain_newtypes_validation_display_and_apply_update_work() {
+    let title = ItemTitle::try_new("  Quantum Diphoton  ").unwrap();
+    let content = ItemContent::try_new("Perturbative QCD").unwrap();
+    assert_eq!(title.as_ref(), "Quantum Diphoton");
+    assert_eq!(content.as_ref(), "Perturbative QCD");
+    assert_eq!(&*title, "Quantum Diphoton");
+    assert_eq!(&*content, "Perturbative QCD");
+    assert_eq!(format!("{title}"), "Quantum Diphoton");
+    assert_eq!(format!("{content}"), "Perturbative QCD");
+
+    assert!(matches!(
+        ItemContent::try_new("x".repeat(MAX_CONTENT_LEN + 1)),
+        Err(AppError::BadRequest(_))
+    ));
+    assert!(matches!(
+        SearchQuery::try_new("q".repeat(MAX_QUERY_LEN + 1), Some(10)),
+        Err(AppError::BadRequest(_))
+    ));
+
+    let mut item = Item::try_new(CreateItem {
+        title: "Initial".to_string(),
+        content: "Original body".to_string(),
+    })
+    .unwrap();
+
+    // 잘못된 본문 업데이트 실패 시 기존 필드 보존
+    assert!(matches!(
+        item.apply_update(UpdateItem {
+            title: Some("Temp".to_string()),
+            content: Some("z".repeat(MAX_CONTENT_LEN + 1)),
+        }),
+        Err(AppError::BadRequest(_))
+    ));
+    assert_eq!(item.title, "Initial");
+
+    item.apply_update(UpdateItem {
+        title: Some("  Updated  ".to_string()),
+        content: Some("Updated body".to_string()),
+    })
+    .unwrap();
+    assert_eq!(item.title, "Updated");
+    assert_eq!(item.content, "Updated body");
 }

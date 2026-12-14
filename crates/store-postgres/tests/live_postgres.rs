@@ -12,7 +12,8 @@ use sqlx::postgres::PgPoolOptions;
 use test_support::fixtures::REAL_ARXIV_PAPERS;
 
 use common::{with_isolated_postgres, with_isolated_postgres_with_config};
-use store_postgres::PostgresPoolConfig;
+use store_postgres::{PostgresItemRepository, PostgresPoolConfig};
+use uuid::Uuid;
 
 #[tokio::test]
 #[ignore = "requires live PostgreSQL instance configured via DATABASE_URL"]
@@ -56,6 +57,31 @@ async fn live_postgres_crud_keyset_and_gin_search_with_real_arxiv_papers() {
         assert_eq!(first.title.as_str(), REAL_ARXIV_PAPERS[0].0);
 
         // Partial update preserves content when only title changes, and returns exact updated Item
+        let from_pool_repo = PostgresItemRepository::from_pool(repo.pool().clone());
+        from_pool_repo
+            .health_check()
+            .await
+            .expect("from_pool repository health_check passes");
+
+        let missing_update = from_pool_repo
+            .update(
+                Uuid::new_v4(),
+                UpdateItem {
+                    title: Some("Missing".to_string()),
+                    content: None,
+                },
+            )
+            .await
+            .expect_err("updating nonexistent UUID returns NotFound");
+        assert!(matches!(missing_update, AppError::NotFound(_)));
+
+        let bad_connect = PostgresItemRepository::connect(
+            "not-a-valid-postgres-url",
+            PostgresPoolConfig::default(),
+        )
+        .await;
+        assert!(matches!(bad_connect, Err(AppError::Internal(_))));
+
         let updated_title =
             "Calculation of prompt diphoton production cross sections (Tevatron/LHC)";
         let updated = repo

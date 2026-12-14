@@ -10,6 +10,7 @@ use tokio::net::TcpListener;
 use tower::ServiceExt;
 
 use rust_api::{create_router, run_healthcheck, AppConfig, ItemRepo};
+use test_support::fixtures::REAL_ARXIV_PAPERS;
 
 fn test_config(api_key: Option<&str>) -> AppConfig {
     AppConfig {
@@ -107,6 +108,22 @@ async fn api_key_auth_enforces_constant_time_check() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 
+    // 3-2. 다른 길이/잘못된 Bearer 토큰 거부 -> 401 (`constant_time_eq` 길이 분기 포함)
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/items")
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer short")
+                .body(Body::from(payload.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
     // 4. 쓰기(POST) 시 올바른 x-api-key -> 201
     let res = app
         .clone()
@@ -137,6 +154,29 @@ async fn api_key_auth_enforces_constant_time_check() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::CREATED);
+
+    // 6. 명시적 ALLOWED_ORIGINS 설정 시 해당 Origin CORS 헤더 반환 검증
+    let mut cors_cfg = test_config(None);
+    cors_cfg.allowed_origins = vec!["https://allowed.example".to_string()];
+    let cors_app = create_router(ItemRepo::in_memory(), &cors_cfg);
+    let cors_res = cors_app
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .header("origin", "https://allowed.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cors_res.status(), StatusCode::OK);
+    assert_eq!(
+        cors_res
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("https://allowed.example")
+    );
 }
 
 #[tokio::test]
@@ -215,6 +255,33 @@ async fn crud_and_bm25_search_pipeline_work_end_to_end() {
     // 제목 + 본문 모두 매칭된 1번 문서가 1순위여야 함
     assert_eq!(hits_arr[0]["item"]["id"].as_str().unwrap(), created_ids[0]);
     assert!(hits_arr[0]["score"].as_f64().unwrap() > hits_arr[1]["score"].as_f64().unwrap());
+
+    // 3-1. 단건 조회 (`GET /api/items/{id}`) 정상 200 및 미존재 UUID 404 검증
+    let get_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/items/{}", created_ids[0]))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_res.status(), StatusCode::OK);
+    let fetched_body = read_json(get_res.into_body()).await;
+    assert_eq!(fetched_body["id"].as_str().unwrap(), created_ids[0]);
+
+    let missing_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/items/00000000-0000-0000-0000-000000000000")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_res.status(), StatusCode::NOT_FOUND);
 
     // 4. 수정(PUT) 후 역색인 갱신 확인
     let update_res = app
@@ -363,31 +430,7 @@ async fn internal_probe_and_rif_load_shedding_work() {
 async fn keyset_pagination_api_validates_cursor_and_traverses_pages() {
     let app = create_router(ItemRepo::in_memory(), &test_config(None));
 
-    // Verbatim real published arXiv abstracts (0704.0001, 0704.0002, 0704.0007, 0704.0010, 0704.0034)
-    let real_papers = [
-        (
-            "Calculation of prompt diphoton production cross sections at Tevatron and LHC energies",
-            "A fully differential calculation in perturbative quantum chromodynamics is presented for the production of massive photon pairs at hadron colliders.",
-        ),
-        (
-            "Sparsity-certifying Graph Decompositions",
-            "We describe a new algorithm, the (k,l)-pebble game with colors, and use it obtain a characterization of the family of (k,l)-sparse graphs.",
-        ),
-        (
-            "Polymer Quantum Mechanics and its Continuum Limit",
-            "A rather non-standard quantum representation of the canonical commutation relations of quantum mechanics systems, known as the polymer representation.",
-        ),
-        (
-            "Partial cubes: structures, characterizations, and constructions",
-            "Partial cubes are isometric subgraphs of hypercubes. Structures on a graph defined by means of semicubes play an important role.",
-        ),
-        (
-            "Origin of adaptive mutants: a quantum measurement?",
-            "This is a supplement to the paper arXiv:q-bio/0701050, containing the text of correspondence sent to Nature in 1990.",
-        ),
-    ];
-
-    for (title, content) in real_papers {
+    for (title, content) in REAL_ARXIV_PAPERS {
         let res = app
             .clone()
             .oneshot(
