@@ -1,0 +1,13 @@
+[advisories]
+ignore = [
+    # sqlx 0.8.x / sqlx-sqlite 0.8.x record libsqlite3-sys ^0.30.1 in Cargo.lock as an
+    # optional dependency, but the `sqlite` feature is disabled workspace-wide
+    # (`cargo tree --target all -i libsqlite3-sys` is empty; no SQLite code is compiled).
+    # Tracked for removal upon migrating to sqlx 0.9+.
+    "RUSTSEC-2026-0459",
+
+    # sqlx-mysql 0.8.x transitively depends on rsa 0.9.x (only used for non-TLS
+    # caching_sha2_password RSA public-key fallback; no patched 0.9.x release exists).
+    # Mitigated by enforcing TLS in production and tracked for sqlx 0.9+ / rsa 0.10.
+    "RUSTSEC-2023-0071",
+]
