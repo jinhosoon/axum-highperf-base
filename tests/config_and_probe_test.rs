@@ -6,9 +6,8 @@ use std::time::Duration;
 use axum::{http::StatusCode, response::IntoResponse};
 use http_body_util::BodyExt;
 use rust_api::{
-    domain::error::AppError,
-    http::error::HttpError,
-    run_healthcheck, AppConfig, LoadTracker,
+    detect_database_scheme, domain::error::AppError, http::error::HttpError, run_healthcheck,
+    AppConfig, DatabaseScheme, ItemRepo, LoadTracker,
 };
 
 #[test]
@@ -78,23 +77,11 @@ fn parse_db_statement_timeout_and_search_bulkhead_handle_bounds() {
 fn parse_db_statement_cache_capacity_and_run_migrations_handle_bounds() {
     assert_eq!(AppConfig::parse_db_statement_cache_capacity(None), 100);
     assert_eq!(AppConfig::parse_db_statement_cache_capacity(Some("0")), 0);
-    assert_eq!(
-        AppConfig::parse_db_statement_cache_capacity(Some(" 250 ")),
-        250
-    );
-    assert_eq!(
-        AppConfig::parse_db_statement_cache_capacity(Some("1000")),
-        1000
-    );
-    assert_eq!(
-        AppConfig::parse_db_statement_cache_capacity(Some("1001")),
-        100
-    );
+    assert_eq!(AppConfig::parse_db_statement_cache_capacity(Some(" 250 ")), 250);
+    assert_eq!(AppConfig::parse_db_statement_cache_capacity(Some("1000")), 1000);
+    assert_eq!(AppConfig::parse_db_statement_cache_capacity(Some("1001")), 100);
     assert_eq!(AppConfig::parse_db_statement_cache_capacity(Some("-1")), 100);
-    assert_eq!(
-        AppConfig::parse_db_statement_cache_capacity(Some("abc")),
-        100
-    );
+    assert_eq!(AppConfig::parse_db_statement_cache_capacity(Some("abc")), 100);
 
     assert!(AppConfig::parse_db_run_migrations(None));
     assert!(!AppConfig::parse_db_run_migrations(Some("false")));
@@ -232,4 +219,42 @@ async fn http_error_maps_all_variants_and_masks_internal_details() {
         assert_eq!(json["error"]["code"].as_u64().unwrap(), expected_status.as_u16() as u64);
         assert_eq!(json["error"]["message"].as_str().unwrap(), expected_msg);
     }
+}
+
+#[test]
+fn detect_database_scheme_dispatches_and_rejects_invalid_urls() {
+    assert_eq!(
+        detect_database_scheme("postgres://user:pw@localhost/items").unwrap(),
+        DatabaseScheme::Postgres
+    );
+    assert_eq!(
+        detect_database_scheme("postgresql://user:pw@localhost/items").unwrap(),
+        DatabaseScheme::Postgres
+    );
+    assert_eq!(
+        detect_database_scheme("mysql://user:pw@localhost:3306/items").unwrap(),
+        DatabaseScheme::Mysql
+    );
+    assert_eq!(
+        detect_database_scheme("  mariadb://user:pw@localhost:3306/items  ").unwrap(),
+        DatabaseScheme::Mysql
+    );
+    assert!(matches!(
+        detect_database_scheme("sqlite://items.db"),
+        Err(AppError::Internal(_))
+    ));
+    assert!(matches!(
+        detect_database_scheme("not-a-url"),
+        Err(AppError::Internal(_))
+    ));
+}
+
+#[tokio::test]
+async fn item_repo_from_config_rejects_unsupported_scheme_without_connecting() {
+    let mut cfg = AppConfig::from_env();
+    cfg.database_url = Some("sqlite://local.db".to_string());
+    let err = ItemRepo::from_config(&cfg)
+        .await
+        .expect_err("unsupported scheme must fail before pool connect");
+    assert!(matches!(err, AppError::Internal(_)));
 }

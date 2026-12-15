@@ -11,7 +11,11 @@ use rust_api::{
     },
     AppConfig, ItemRepo,
 };
-use test_support::{fixtures::REAL_ARXIV_PAPERS, postgres::with_isolated_schema};
+use test_support::{
+    fixtures::REAL_ARXIV_PAPERS,
+    mysql::with_isolated_database,
+    postgres::with_isolated_schema,
+};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -441,6 +445,123 @@ async fn live_postgres_rest_to_grpc_shared_storage_roundtrip() {
             .await
             .expect("empty after delete");
         assert!(empty_page.items.is_empty() && !empty_page.has_more);
+
+        let missing_err = client
+            .get_item(pb::GetItemRequest {
+                id: created.id.to_string(),
+            })
+            .await
+            .expect_err("gRPC GetItem sees deletion from REST adapter");
+        assert_eq!(missing_err.code(), Code::NotFound);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires live MySQL 8.4 instance configured via MYSQL_URL"]
+async fn live_mysql_rest_to_grpc_shared_storage_roundtrip() {
+    with_isolated_database(|db| async move {
+        let rest_config = AppConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            allowed_origins: vec![],
+            api_key: None,
+            max_concurrency: 128,
+            max_in_memory_items: 50_000,
+            request_timeout_secs: 5,
+            database_url: Some(db.database_url.clone()),
+            db_max_connections: 4,
+            db_statement_timeout_ms: 5_000,
+            db_search_max_concurrency: 2,
+            db_statement_cache_capacity: 100,
+            db_run_migrations: true,
+        };
+        let mut grpc_config = rest_config.clone();
+        grpc_config.db_run_migrations = false;
+
+        let rest_repo = ItemRepo::from_config(&rest_config)
+            .await
+            .expect("rest_repo connects to isolated mysql database");
+        if let ItemRepo::Mysql(ref my) = rest_repo {
+            db.register_pool(my.pool().clone());
+        }
+
+        let grpc_repo = ItemRepo::from_config(&grpc_config)
+            .await
+            .expect("grpc_repo connects to isolated mysql database");
+        if let ItemRepo::Mysql(ref my) = grpc_repo {
+            db.register_pool(my.pool().clone());
+        }
+
+        assert_eq!(rest_repo.backend_name(), "MySQL");
+        assert_eq!(grpc_repo.backend_name(), "MySQL");
+
+        let initial_page = rest_repo
+            .find_page(PageQuery::try_new(Some(10), None).unwrap())
+            .await
+            .expect("initial empty");
+        assert!(initial_page.items.is_empty() && !initial_page.has_more);
+
+        let (title, content) = REAL_ARXIV_PAPERS[0];
+        let created = rest_repo
+            .create(CreateItem {
+                title: title.to_string(),
+                content: content.to_string(),
+            })
+            .await
+            .expect("REST repo creates real arXiv item in MySQL");
+
+        let (addr, server_handle) = spawn_grpc_server(grpc_repo)
+            .await
+            .expect("gRPC server binds");
+        let _server = AbortOnDrop(server_handle);
+        let mut client = ItemServiceClient::connect(format!("http://{addr}"))
+            .await
+            .expect("gRPC client connects");
+
+        let updated = rest_repo
+            .update(
+                created.id,
+                UpdateItem {
+                    title: Some(format!("{} (v2)", title)),
+                    content: None,
+                },
+            )
+            .await
+            .expect("REST repo updates item in MySQL");
+        assert!(updated.title.ends_with("(v2)"));
+
+        let fetched = client
+            .get_item(pb::GetItemRequest {
+                id: created.id.to_string(),
+            })
+            .await
+            .expect("gRPC GetItem sees item updated via REST adapter")
+            .into_inner();
+        assert_eq!(fetched.id, created.id.to_string());
+        assert_eq!(fetched.title, updated.title.as_str());
+        assert_eq!(fetched.content, content);
+
+        let mut stream = client
+            .search_items_stream(pb::SearchItemsRequest {
+                query: "diphoton".to_string(),
+                limit: 10,
+            })
+            .await
+            .expect("gRPC SearchItemsStream succeeds against isolated MySQL")
+            .into_inner();
+        let mut hits = Vec::new();
+        while let Some(reply) = stream.message().await.expect("stream reply") {
+            if let Some(item) = reply.item {
+                hits.push(item.id);
+            }
+        }
+        assert_eq!(hits, vec![created.id.to_string()]);
+
+        rest_repo
+            .delete(created.id)
+            .await
+            .expect("REST repo deletes item from MySQL");
 
         let missing_err = client
             .get_item(pb::GetItemRequest {

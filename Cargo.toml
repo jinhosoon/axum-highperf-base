@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/domain", "crates/store-postgres", "crates/grpc-service", "crates/test-support"]
+members = [".", "crates/domain", "crates/store-postgres", "crates/store-mysql", "crates/grpc-service", "crates/test-support"]
 resolver = "2"
 
 [workspace.dependencies]
@@ -17,12 +17,14 @@ version = "0.1.0"
 edition = "2021"
 
 [features]
-default = ["postgres"]
+default = ["postgres", "mysql"]
 postgres = ["dep:store-postgres"]
+mysql = ["dep:store-mysql"]
 
 [dependencies]
 domain = { path = "crates/domain" }
 store-postgres = { path = "crates/store-postgres", optional = true }
+store-mysql = { path = "crates/store-mysql", optional = true }
 axum = "0.8"
 tokio = { workspace = true }
 serde = { workspace = true }

@@ -24,15 +24,16 @@ CI/CD: Developer → GitHub → GitHub Actions (RustSec + cargo test --workspace
 |---|---|---|
 | `domain` (`crates/domain/`) | 외부 웹/DB 의존성 없는 순수 도메인 (`Item`, Newtype, `PageCursor`/`ItemPage`, `AppError`, `ItemRepository` Port) | Library Crate |
 | `store-postgres` (`crates/store-postgres/`) | PostgreSQL 16 Outbound Adapter (`sqlx` 0.8 + `jiff-sqlx`, `GENERATED ALWAYS AS tsvector` + **GIN**, `(created_at DESC, id DESC)` Keyset 인덱스) | Library Crate (`postgres` feature) |
-| `rust-api` (`src/`) | 코어 어댑터, `Arc<Item>` 64-Shard `RwLock` + Top-K `BinaryHeap` BM25 + `BTreeSet` Keyset 페이징, `DATABASE_URL` 기반 Postgres 전환, CAS RIF Backpressure | HTTP/1.1 (`PORT=8080`) |
-| `grpc-service` (`crates/grpc-service/`) | `ItemRepo` 재사용 `tonic` 0.14 gRPC 서버 (`Create/Get/Delete`, `SearchItemsStream`), REST와 PostgreSQL 공유 가능, `TCP_NODELAY` 적용 | HTTP/2 gRPC (`GRPC_PORT=50051`) |
+| `store-mysql` (`crates/store-mysql/`) | MySQL 8.4 InnoDB Outbound Adapter (`sqlx` 0.8 + `time`, `seq_id` Clustered PK + `BINARY(16)` UUID + **FULLTEXT Boolean** + OR 전개 Keyset) | Library Crate (`mysql` feature) |
+| `rust-api` (`src/`) | 코어 어댑터, `Arc<Item>` 64-Shard `RwLock` + Top-K `BinaryHeap` BM25 + `BTreeSet` Keyset 페이징, `DATABASE_URL` 스킴 기반 PG/MySQL 전환, CAS RIF Backpressure | HTTP/1.1 (`PORT=8080`) |
+| `grpc-service` (`crates/grpc-service/`) | `ItemRepo` 재사용 `tonic` 0.14 gRPC 서버 (`Create/Get/Delete`, `SearchItemsStream`), REST와 PG/MySQL 공유 가능, `TCP_NODELAY` 적용 | HTTP/2 gRPC (`GRPC_PORT=50051`) |
 
 ## 기술 스택
 
 | 영역 | 기술 |
 |---|---|
-| **백엔드 / 타입 설계** | Rust, Axum 0.8, Tokio, `thiserror`, Newtype (`ItemTitle`, `ItemContent`, `SearchQuery`), 닫힌 `enum ItemRepo` 정적 다형성 |
-| **영속 저장소 (DB)** | **PostgreSQL 16** (`sqlx` 0.8 + `jiff-sqlx`, runtime query, `STORAGE MAIN` + `LZ4`, `websearch_to_tsquery` + `ts_rank(..., 1)` **GIN FTS**, `(created_at DESC, id DESC)` Keyset 인덱스, Search Bulkhead & `statement_timeout`) |
+| **백엔드 / 타입 설계** | Rust, Axum 0.8, Tokio, `thiserror`, Newtype (`ItemTitle`, `ItemContent`, `SearchQuery`), 닫힌 `enum ItemRepo` 정적 다형성 (`postgres://` · `mysql://` 스킴 디스패치) |
+| **영속 저장소 (DB)** | **PostgreSQL 16** (`sqlx` 0.8 + `jiff-sqlx`, `STORAGE MAIN` + `LZ4`, `websearch_to_tsquery` + `ts_rank(..., 1)` **GIN FTS**, RVC Keyset) & **MySQL 8.4** (`sqlx` 0.8 InnoDB Clustered `seq_id`, `FULLTEXT Boolean` + 앱 불용어 필터, OR 전개 Keyset, `max_execution_time`), Search Bulkhead & 격리 하네스 |
 | **검색 / 동시성 엔진** | 외부 검색 크레이트 없는 **인메모리 역색인(Inverted Index) + Okapi BM25** ($k_1=1.2, b=0.75$, 제목 가중치 2x), **`Arc<Item>` 64-Shard `RwLock`** |
 | **과부하 보호** | Lock-free CAS `LoadTracker` (Future 취소 안전 RAII `RifGuard`), Fail-Fast `503` Load Shedding, `GET /internal/probe` |
 | **gRPC / 스트리밍** | `tonic` 0.14 + `prost` 0.14 (`proto/items.proto`), Unary CRUD & BM25 `SearchItemsStream`, accepted 소켓 `TCP_NODELAY` |
@@ -86,14 +87,22 @@ DATABASE_URL="postgres://app:app_dev_password@127.0.0.1:5432/items" cargo run --
 docker compose --profile pgbouncer up -d
 DATABASE_URL="postgres://app:app_dev_password@127.0.0.1:6432/items" DB_RUN_MIGRATIONS=false cargo run --release -p rust-api
 
-# 3) DB 어댑터 제외 빌드 (--no-default-features)
-cargo check -p rust-api --no-default-features
+# 2-2) MySQL 8.4 InnoDB 모드 실행 (`mysql://` 스킴으로 ItemRepo::Mysql 자동 전환)
+docker compose --profile mysql up -d --wait mysql
+DATABASE_URL="mysql://app:app_dev_password@127.0.0.1:3306/items" cargo run --release -p rust-api
+DATABASE_URL="mysql://app:app_dev_password@127.0.0.1:3306/items" cargo run --release -p grpc-service
 
-# 4) PostgreSQL / PgBouncer 라이브 통합 테스트
-# ※ `DATABASE_URL` 테스트는 격리 임시 스키마(`test_<uuid>`)를 자동 생성·삭제하지만,
+# 3) DB 어댑터 Feature 조합 검증 (--no-default-features / postgres / mysql)
+cargo check -p rust-api --no-default-features
+cargo check -p rust-api --no-default-features --features postgres
+cargo check -p rust-api --no-default-features --features mysql
+
+# 4) PostgreSQL / PgBouncer / MySQL 라이브 통합 테스트
+# ※ `DATABASE_URL`(임시 스키마 `test_<uuid>`)과 `MYSQL_URL`(임시 DB `test_<uuid>`) 테스트는 격리 환경에서 자동 삭제되지만,
 #   `PGBOUNCER_URL` 테스트는 PgBouncer의 `IGNORE_STARTUP_PARAMETERS=options` 제약으로 스키마 격리 없이 대상 DB에 직접 쓰기·삭제하므로 전용 테스트 DB에서 실행하세요.
 DATABASE_URL="postgres://app:app_dev_password@127.0.0.1:5432/items" \
   PGBOUNCER_URL="postgres://app:app_dev_password@127.0.0.1:6432/items" \
+  MYSQL_URL="mysql://app:app_dev_password@127.0.0.1:3306/items" \
   cargo test --workspace -- --ignored
 ```
 
@@ -151,9 +160,9 @@ docker run -p 8080:8080 rust-api
 | `rust-api` / `grpc-service` | `API_KEY` | *(미설정 시 비활성화)* | REST(`POST`/`PUT`/`DELETE`) 및 gRPC(`CreateItem`/`DeleteItem`) 쓰기 보호용 API 키 |
 | `rust-api` | `MAX_CONCURRENCY` | `1024` | RIF 백프레셔 / `503` Load Shedding 임계치 (`Semaphore::MAX_PERMITS` 상한 검증) |
 | `rust-api` | `MAX_IN_MEMORY_ITEMS` | `50000` | 인메모리 어댑터 최대 저장 항목 수 |
-| `rust-api` / `grpc-service` | `DATABASE_URL` | *(미설정 시 InMemory)* | PostgreSQL 접속 URI (설정 시 `PostgresItemRepository` 활성화 및 자동 마이그레이션) |
-| `rust-api` / `grpc-service` | `DB_MAX_CONNECTIONS` | `cores * 2` (`4..=32`) | PostgreSQL 커넥션 풀 최대 연결 수 (`1..=200`, 호스트 코어 수 기반 기본값 산출) |
-| `rust-api` / `grpc-service` | `DB_STATEMENT_TIMEOUT_MS` | `5000` | PostgreSQL 세션 쿼리 타임아웃 ms (`100..=60000`, Direct PG는 startup `options` 적용; PgBouncer 경유 시 `IGNORE_STARTUP_PARAMETERS=options`로 인해 PG 서버/Role 기본값 + `QUERY_TIMEOUT` 백스톱 사용) |
+| `rust-api` / `grpc-service` | `DATABASE_URL` | *(미설정 시 InMemory)* | DB 접속 URI (`postgres://`·`postgresql://` → PostgreSQL, `mysql://`·`mariadb://` → MySQL 8.4 자동 전환) |
+| `rust-api` / `grpc-service` | `DB_MAX_CONNECTIONS` | `cores * 2` (`4..=32`) | DB 커넥션 풀 최대 연결 수 (`1..=200`, 호스트 코어 수 기반 기본값 산출) |
+| `rust-api` / `grpc-service` | `DB_STATEMENT_TIMEOUT_MS` | `5000` | DB 세션 쿼리 타임아웃 ms (`100..=60000` — Direct PG `options` [PgBouncer는 서버/Role 기본값 + `QUERY_TIMEOUT` 백스톱], MySQL `max_execution_time` + `innodb_lock_wait_timeout`) |
 | `rust-api` / `grpc-service` | `DB_SEARCH_MAX_CONCURRENCY` | `DB_MAX_CONNECTIONS / 2` | FTS `search()` 전용 Bulkhead 세마포어 상한 (`1..=DB_MAX_CONNECTIONS`) |
 | `rust-api` / `grpc-service` | `DB_STATEMENT_CACHE_CAPACITY` | `100` | `sqlx` 커넥션별 Prepared Statement LRU 캐시 크기 (`0..=1000`, PgBouncer `MAX_PREPARED_STATEMENTS` 이하 권장) |
 | `rust-api` / `grpc-service` | `DB_RUN_MIGRATIONS` | `true` | 기동 시 SQLx 마이그레이션 실행 여부 (PgBouncer Transaction Pooling·다중 레플리카는 `false` 권장) |
@@ -215,15 +224,23 @@ curl http://localhost:8080/internal/probe
 │   │   ├── src/
 │   │   │   └── lib.rs                  # PostgresPoolConfig, PostgresItemRepository (순수 프로덕션 코드)
 │   │   └── tests/                      # PostgreSQL 설정·DDL·격리 라이브 테스트
+│   ├── store-mysql/                    # [MySQL Adapter] sqlx 0.8 + InnoDB Clustered seq_id + FULLTEXT
+│   │   ├── build.rs
+│   │   ├── migrations/
+│   │   │   └── 0001_create_items.sql   # seq_id PK + BINARY(16) + DATETIME(6) + Keyset + FULLTEXT
+│   │   ├── src/
+│   │   │   └── lib.rs                  # MysqlPoolConfig, MysqlItemRepository (순수 프로덕션 코드)
+│   │   └── tests/                      # MySQL 설정·불용어·DDL·격리 라이브 테스트
 │   ├── grpc-service/                   # [gRPC Adapter] tonic HTTP/2 + Protobuf 서버
 │   │   ├── build.rs
 │   │   ├── proto/items.proto
 │   │   ├── src/{lib.rs,main.rs}
-│   │   └── tests/                      # gRPC Unary/Streaming 및 REST↔gRPC 공유 스토리지 테스트
-│   └── test-support/                   # [dev-dependencies 전용] DB 스키마 격리 하네스·공용 arXiv 픽스처
+│   │   └── tests/                      # gRPC Unary/Streaming 및 REST↔PG/MySQL 공유 스토리지 테스트
+│   └── test-support/                   # [dev-dependencies 전용] PG 스키마·MySQL DB 격리 하네스·공용 픽스처
 ├── tests/                              # 워크스페이스 통합·설정·프로브·인메모리 저장소 테스트 (`internal/` 포함)
 │   └── integration_test.rs             # REST, API Key 인증, Keyset 페이징, RIF Shedding 통합 테스트
-├── docker-compose.yml                  # 로컬 PostgreSQL 16 + PgBouncer(--profile pgbouncer)
+├── docker/mysql/init/                  # MySQL 8.4 격리 테스트 DB(`test_%`) 권한 초기화 스크립트
+├── docker-compose.yml                  # 로컬 PostgreSQL 16 + PgBouncer(--profile pgbouncer) + MySQL 8.4(--profile mysql)
 ├── flake.nix                           # Nix Flakes 재현 가능 개발/빌드 환경 (`flake.lock` 포함)
 ├── Dockerfile                          # 멀티 스테이지 빌드 (보안 강화 + 자체 헬스체크)
 ├── k8s/                                # Deployment (RollingUpdate), Service, HPA (2~10 Pods)

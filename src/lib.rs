@@ -10,6 +10,8 @@ pub use cli::run_healthcheck;
 pub use config::AppConfig;
 pub use http::create_router;
 pub use http::probe::{LoadTracker, ProbeSnapshot};
-pub use store::{InMemoryItemRepository, ItemRepo};
+pub use store::{detect_database_scheme, DatabaseScheme, InMemoryItemRepository, ItemRepo};
 #[cfg(feature = "postgres")]
 pub use store::PostgresItemRepository;
+#[cfg(feature = "mysql")]
+pub use store::MysqlItemRepository;

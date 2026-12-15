@@ -63,5 +63,36 @@ services:
       timeout: 3s
       retries: 15
 
+  mysql:
+    image: mysql:8.4
+    profiles: ["mysql"]
+    ports:
+      - "127.0.0.1:3306:3306"
+    environment:
+      MYSQL_ROOT_PASSWORD: root_dev_password
+      MYSQL_DATABASE: items
+      MYSQL_USER: app
+      MYSQL_PASSWORD: app_dev_password
+    command:
+      [
+        "--innodb-buffer-pool-size=256M",
+        "--innodb-log-buffer-size=16M",
+        "--innodb-flush-log-at-trx-commit=1",
+        "--local-infile=1",
+        "--max-connections=151",
+        "--character-set-server=utf8mb4",
+        "--collation-server=utf8mb4_0900_ai_ci",
+      ]
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./docker/mysql/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uapp", "-papp_dev_password", "--silent"]
+      interval: 3s
+      timeout: 5s
+      retries: 40
+      start_period: 60s
+
 volumes:
   postgres_data:
+  mysql_data:

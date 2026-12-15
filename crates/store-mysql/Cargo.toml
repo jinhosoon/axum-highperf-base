@@ -1,0 +1,16 @@
+[package]
+name = "store-mysql"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+domain = { path = "../domain" }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "mysql", "uuid", "time", "migrate", "macros"] }
+time = "0.3"
+jiff.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+test-support = { path = "../test-support", default-features = false, features = ["mysql"] }

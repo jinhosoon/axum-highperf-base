@@ -1,0 +1,2 @@
+GRANT ALL PRIVILEGES ON `test\_%`.* TO 'app'@'%';
+FLUSH PRIVILEGES;

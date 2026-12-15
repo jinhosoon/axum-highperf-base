@@ -6,9 +6,10 @@ publish = false
 
 [features]
 default = ["postgres"]
-postgres = ["dep:sqlx", "dep:tokio", "dep:uuid"]
+postgres = ["dep:sqlx", "dep:tokio", "dep:uuid", "sqlx/postgres"]
+mysql = ["dep:sqlx", "dep:tokio", "dep:uuid", "sqlx/mysql"]
 
 [dependencies]
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "postgres", "uuid"], optional = true }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "uuid"], optional = true }
 tokio = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
