@@ -1,0 +1,44 @@
+syntax = "proto3";
+
+package items.v1;
+
+message CreateItemRequest {
+  string title = 1;
+  string content = 2;
+}
+
+message GetItemRequest {
+  string id = 1;
+}
+
+message DeleteItemRequest {
+  string id = 1;
+}
+
+message DeleteItemReply {
+  bool deleted = 1;
+}
+
+message SearchItemsRequest {
+  string query = 1;
+  uint32 limit = 2;
+}
+
+message ItemReply {
+  string id = 1;
+  string title = 2;
+  string content = 3;
+  string created_at = 4;
+}
+
+message ScoredItemReply {
+  ItemReply item = 1;
+  double score = 2;
+}
+
+service ItemService {
+  rpc CreateItem (CreateItemRequest) returns (ItemReply);
+  rpc GetItem (GetItemRequest) returns (ItemReply);
+  rpc DeleteItem (DeleteItemRequest) returns (DeleteItemReply);
+  rpc SearchItemsStream (SearchItemsRequest) returns (stream ScoredItemReply);
+}

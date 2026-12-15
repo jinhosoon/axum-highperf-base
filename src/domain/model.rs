@@ -1,5 +1,6 @@
 use std::fmt;
 use std::ops::Deref;
+use std::sync::Arc;
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -175,7 +176,7 @@ pub struct Item {
 /// BM25 관련도 점수가 포함된 검색 결과 모델
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScoredItem {
-    pub item: Item,
+    pub item: Arc<Item>,
     pub score: f64,
 }
 

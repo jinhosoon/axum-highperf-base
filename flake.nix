@@ -19,6 +19,9 @@
           cargoLock = {
             lockFile = ./Cargo.lock;
           };
+          nativeBuildInputs = [ pkgs.protobuf ];
+          cargoBuildFlags = [ "-p" "rust-api" ];
+          cargoTestFlags = [ "-p" "rust-api" ];
           meta = with pkgs.lib; {
             description = "High-performance Rust Axum backend with Inverted Index + Okapi BM25 search";
             mainProgram = "rust-api";
@@ -33,6 +36,7 @@
             rustfmt
             rust-analyzer
             pkg-config
+            protobuf
           ];
 
           RUST_LOG = "rust_api=debug,tower_http=debug";

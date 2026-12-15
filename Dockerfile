@@ -5,17 +5,20 @@ FROM rust:1-slim AS builder
 
 WORKDIR /app
 
-# 의존성 캐싱: Cargo.toml/lock만 먼저 복사하여 레이어 캐시 활용
+# 의존성 캐싱: 워크스페이스 Cargo.toml/lock만 먼저 복사하여 레이어 캐시 활용
 COPY Cargo.toml Cargo.lock* ./
-RUN mkdir src && \
+COPY crates/grpc-service/Cargo.toml ./crates/grpc-service/Cargo.toml
+RUN mkdir -p src crates/grpc-service/src && \
     echo "" > src/lib.rs && \
     echo "fn main() {}" > src/main.rs && \
-    cargo build --release && \
+    echo "" > crates/grpc-service/src/lib.rs && \
+    echo "fn main() {}" > crates/grpc-service/src/main.rs && \
+    cargo build --release -p rust-api && \
     rm -rf src
 
 # 실제 소스 복사 후 빌드
 COPY src ./src
-RUN touch src/lib.rs src/main.rs && cargo build --release
+RUN touch src/lib.rs src/main.rs && cargo build --release -p rust-api
 
 # ──────────────────────────────────────────────
 # Stage 2: Runtime (경량 + 보안)

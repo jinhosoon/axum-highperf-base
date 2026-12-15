@@ -1,6 +1,7 @@
 pub mod error;
 pub mod handler;
 pub mod middleware;
+pub mod probe;
 
 use axum::{
     error_handling::HandleErrorLayer,
@@ -20,6 +21,7 @@ use handler::{
     create_item, delete_item, get_item, health_check, list_items, search_items, update_item,
 };
 use middleware::{api_key_auth, build_cors_layer};
+use probe::{probe_handler, rif_load_shedding, LoadTracker};
 
 /// 최대 요청 본문 크기 (64 KiB)
 pub const MAX_BODY_SIZE: usize = 64 * 1024;
@@ -30,6 +32,10 @@ pub const MAX_BODY_SIZE: usize = 64 * 1024;
 /// 정적 디스패치 라우터를 구성합니다.
 pub fn create_router(repo: impl Into<ItemRepo>, config: &AppConfig) -> Router {
     let cors = build_cors_layer(config);
+    let max_rif = config
+        .max_concurrency
+        .min(tokio::sync::Semaphore::MAX_PERMITS);
+    let load_tracker = LoadTracker::new(max_rif);
 
     let api_routes = Router::new()
         .route("/api/items", get(list_items).post(create_item))
@@ -38,19 +44,25 @@ pub fn create_router(repo: impl Into<ItemRepo>, config: &AppConfig) -> Router {
             "/api/items/{id}",
             get(get_item).put(update_item).delete(delete_item),
         )
-        .route_layer(from_fn_with_state(config.api_key.clone(), api_key_auth));
+        .route_layer(from_fn_with_state(config.api_key.clone(), api_key_auth))
+        .route_layer(ConcurrencyLimitLayer::new(max_rif.max(1)))
+        .route_layer(from_fn_with_state(load_tracker.clone(), rif_load_shedding));
+
+    let probe_route = Router::new()
+        .route("/internal/probe", get(probe_handler))
+        .with_state(load_tracker);
 
     Router::new()
         .route("/health", get(health_check))
         .merge(api_routes)
         .with_state(repo.into())
+        .merge(probe_route)
         .layer(DefaultBodyLimit::max(MAX_BODY_SIZE))
         .layer(
             ServiceBuilder::new()
                 .layer(TraceLayer::new_for_http())
                 .layer(cors)
                 .layer(CompressionLayer::new())
-                .layer(ConcurrencyLimitLayer::new(config.max_concurrency))
                 .layer(HandleErrorLayer::new(|_: BoxError| async {
                     StatusCode::REQUEST_TIMEOUT
                 }))
