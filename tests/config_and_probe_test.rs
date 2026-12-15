@@ -75,6 +75,40 @@ fn parse_db_statement_timeout_and_search_bulkhead_handle_bounds() {
 }
 
 #[test]
+fn parse_db_statement_cache_capacity_and_run_migrations_handle_bounds() {
+    assert_eq!(AppConfig::parse_db_statement_cache_capacity(None), 100);
+    assert_eq!(AppConfig::parse_db_statement_cache_capacity(Some("0")), 0);
+    assert_eq!(
+        AppConfig::parse_db_statement_cache_capacity(Some(" 250 ")),
+        250
+    );
+    assert_eq!(
+        AppConfig::parse_db_statement_cache_capacity(Some("1000")),
+        1000
+    );
+    assert_eq!(
+        AppConfig::parse_db_statement_cache_capacity(Some("1001")),
+        100
+    );
+    assert_eq!(AppConfig::parse_db_statement_cache_capacity(Some("-1")), 100);
+    assert_eq!(
+        AppConfig::parse_db_statement_cache_capacity(Some("abc")),
+        100
+    );
+
+    assert!(AppConfig::parse_db_run_migrations(None));
+    assert!(!AppConfig::parse_db_run_migrations(Some("false")));
+    assert!(!AppConfig::parse_db_run_migrations(Some("0")));
+    assert!(!AppConfig::parse_db_run_migrations(Some(" NO ")));
+    assert!(!AppConfig::parse_db_run_migrations(Some("off")));
+    assert!(AppConfig::parse_db_run_migrations(Some("true")));
+    assert!(AppConfig::parse_db_run_migrations(Some("1")));
+    assert!(AppConfig::parse_db_run_migrations(Some("yes")));
+    assert!(AppConfig::parse_db_run_migrations(Some("on")));
+    assert!(AppConfig::parse_db_run_migrations(Some("invalid")));
+}
+
+#[test]
 fn rif_guard_releases_on_drop_and_updates_ema() {
     let tracker = LoadTracker::new(4);
     assert_eq!(tracker.snapshot().rif, 0);
@@ -121,6 +155,7 @@ fn app_config_from_env_and_bind_addr_return_bounded_defaults() {
     assert!((4..=200).contains(&cfg.db_max_connections));
     assert!((100..=60_000).contains(&cfg.db_statement_timeout_ms));
     assert!((1..=cfg.db_max_connections).contains(&cfg.db_search_max_concurrency));
+    assert!(cfg.db_statement_cache_capacity <= 1_000);
     assert_eq!(cfg.bind_addr(), format!("{}:{}", cfg.host, cfg.port));
 }
 

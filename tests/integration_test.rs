@@ -25,6 +25,8 @@ fn test_config(api_key: Option<&str>) -> AppConfig {
         db_max_connections: 12,
         db_statement_timeout_ms: 5_000,
         db_search_max_concurrency: 6,
+        db_statement_cache_capacity: 100,
+        db_run_migrations: true,
     }
 }
 

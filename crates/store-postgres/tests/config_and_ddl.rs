@@ -12,6 +12,7 @@ fn default_pool_config_has_bounded_settings() {
     assert_eq!(cfg.acquire_timeout, Duration::from_secs(3));
     assert_eq!(cfg.idle_timeout, Duration::from_secs(300));
     assert_eq!(cfg.statement_timeout, Duration::from_secs(5));
+    assert_eq!(cfg.statement_cache_capacity, 100);
     assert_eq!(
         cfg.resolved_search_max_concurrency(),
         ((expected_max as usize) / 2).max(1)

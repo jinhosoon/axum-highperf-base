@@ -14,6 +14,8 @@ pub struct AppConfig {
     pub db_max_connections: usize,
     pub db_statement_timeout_ms: u64,
     pub db_search_max_concurrency: usize,
+    pub db_statement_cache_capacity: usize,
+    pub db_run_migrations: bool,
 }
 
 impl AppConfig {
@@ -59,6 +61,12 @@ impl AppConfig {
             std::env::var("DB_SEARCH_MAX_CONCURRENCY").ok().as_deref(),
             db_max_connections,
         );
+        let db_statement_cache_capacity = Self::parse_db_statement_cache_capacity(
+            std::env::var("DB_STATEMENT_CACHE_CAPACITY").ok().as_deref(),
+        );
+        let db_run_migrations = Self::parse_db_run_migrations(
+            std::env::var("DB_RUN_MIGRATIONS").ok().as_deref(),
+        );
 
         Self {
             host,
@@ -72,6 +80,8 @@ impl AppConfig {
             db_max_connections,
             db_statement_timeout_ms,
             db_search_max_concurrency,
+            db_statement_cache_capacity,
+            db_run_migrations,
         }
     }
 
@@ -118,6 +128,22 @@ impl AppConfig {
         let max_conns = db_max_connections.max(1);
         let default = (max_conns / 2).max(1);
         Self::parse_positive_usize_bounded(raw, default, max_conns)
+    }
+
+    /// `DB_STATEMENT_CACHE_CAPACITY` 문자열을 `0..=1_000` (기본 `100`) 범위로 파싱 (`0` = 비활성화)
+    pub fn parse_db_statement_cache_capacity(raw: Option<&str>) -> usize {
+        raw.map(str::trim)
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| (0..=1_000).contains(&n))
+            .unwrap_or(100)
+    }
+
+    /// `DB_RUN_MIGRATIONS` 문자열을 불리언으로 파싱 (기본 `true`; `"false"|"0"|"no"|"off"`만 `false`)
+    pub fn parse_db_run_migrations(raw: Option<&str>) -> bool {
+        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("false" | "0" | "no" | "off") => false,
+            Some("true" | "1" | "yes" | "on") | None | Some(_) => true,
+        }
     }
 
     pub fn bind_addr(&self) -> String {

@@ -277,3 +277,184 @@ async fn live_postgres_statement_timeout_maps_sqlstate_57014() {
     })
     .await;
 }
+
+#[tokio::test]
+#[ignore = "requires live PostgreSQL instance configured via DATABASE_URL"]
+async fn live_postgres_statement_cache_zero_crud_and_search_work() {
+    let mut cfg = PostgresPoolConfig::with_max_connections(4);
+    cfg.statement_cache_capacity = 0;
+
+    with_isolated_postgres_with_config(cfg, |ctx| async move {
+        let created = ctx
+            .repo
+            .create(CreateItem {
+                title: REAL_ARXIV_PAPERS[2].0.to_string(),
+                content: REAL_ARXIV_PAPERS[2].1.to_string(),
+            })
+            .await
+            .expect("create with statement_cache_capacity=0");
+
+        let fetched = ctx
+            .repo
+            .find_by_id(created.id)
+            .await
+            .expect("find_by_id")
+            .expect("created item present");
+        assert_eq!(fetched.id, created.id);
+
+        let updated = ctx
+            .repo
+            .update(
+                created.id,
+                UpdateItem {
+                    title: Some(format!("{} (uncached)", REAL_ARXIV_PAPERS[2].0)),
+                    content: None,
+                },
+            )
+            .await
+            .expect("update with statement_cache_capacity=0");
+        assert!(updated.title.ends_with("(uncached)"));
+
+        let page = ctx
+            .repo
+            .find_page(PageQuery::try_new(Some(10), None).unwrap())
+            .await
+            .expect("find_page with statement_cache_capacity=0");
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].id, created.id);
+
+        let hits = ctx
+            .repo
+            .search(SearchQuery::try_new("quantum", Some(10)).unwrap())
+            .await
+            .expect("search with statement_cache_capacity=0");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].item.id, created.id);
+
+        ctx.repo
+            .delete(created.id)
+            .await
+            .expect("delete with statement_cache_capacity=0");
+        assert!(
+            ctx.repo
+                .find_by_id(created.id)
+                .await
+                .expect("find_by_id after delete")
+                .is_none()
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires live PgBouncer instance configured via PGBOUNCER_URL"]
+async fn live_pgbouncer_transaction_pooling_roundtrip() {
+    let Ok(pgbouncer_url) = std::env::var("PGBOUNCER_URL") else {
+        eprintln!("PGBOUNCER_URL unset; skipping live PgBouncer transaction pooling test");
+        return;
+    };
+    if pgbouncer_url.trim().is_empty() {
+        eprintln!("PGBOUNCER_URL empty; skipping live PgBouncer transaction pooling test");
+        return;
+    }
+
+    let mut cfg = PostgresPoolConfig::with_max_connections(8);
+    cfg.min_connections = 2;
+    cfg.statement_cache_capacity = 100;
+
+    let repo = PostgresItemRepository::connect(&pgbouncer_url, cfg)
+        .await
+        .expect("connect to PgBouncer transaction pool");
+    repo.health_check()
+        .await
+        .expect("PgBouncer health check passes");
+
+    let created_ids = Arc::new(std::sync::Mutex::new(Vec::<Uuid>::new()));
+    let cleanup_ids = Arc::clone(&created_ids);
+    let repo_for_tasks = repo.clone();
+
+    let join = tokio::spawn(async move {
+        let mut handles = Vec::with_capacity(8);
+        for task_idx in 0..8 {
+            let task_repo = repo_for_tasks.clone();
+            let task_ids = Arc::clone(&created_ids);
+            handles.push(tokio::spawn(async move {
+                let (title, content) = REAL_ARXIV_PAPERS[task_idx % REAL_ARXIV_PAPERS.len()];
+                let created = task_repo
+                    .create(CreateItem {
+                        title: format!("{title} [pgbouncer-{task_idx}]"),
+                        content: content.to_string(),
+                    })
+                    .await
+                    .expect("create via PgBouncer");
+                task_ids.lock().unwrap().push(created.id);
+
+                let fetched = task_repo
+                    .find_by_id(created.id)
+                    .await
+                    .expect("find_by_id via PgBouncer")
+                    .expect("created item visible through PgBouncer");
+                assert_eq!(fetched.id, created.id);
+
+                let updated = task_repo
+                    .update(
+                        created.id,
+                        UpdateItem {
+                            title: Some(format!("{title} [pgbouncer-updated-{task_idx}]")),
+                            content: None,
+                        },
+                    )
+                    .await
+                    .expect("multi-statement update tx via PgBouncer");
+                assert!(updated.title.contains("pgbouncer-updated"));
+
+                let page = task_repo
+                    .find_page(PageQuery::try_new(Some(10), None).unwrap())
+                    .await
+                    .expect("find_page via PgBouncer");
+                assert!(!page.items.is_empty());
+
+                let hits = task_repo
+                    .search(SearchQuery::try_new("quantum", Some(5)).unwrap())
+                    .await
+                    .expect("GIN search via PgBouncer");
+                assert!(!hits.is_empty());
+                assert!(hits.windows(2).all(|w| w[0].score >= w[1].score));
+
+                task_repo
+                    .delete(created.id)
+                    .await
+                    .expect("delete via PgBouncer");
+                assert!(
+                    task_repo
+                        .find_by_id(created.id)
+                        .await
+                        .expect("verify deleted via PgBouncer")
+                        .is_none()
+                );
+            }));
+        }
+
+        for h in handles {
+            h.await.expect("PgBouncer concurrent task completed");
+        }
+    })
+    .await;
+
+    let ids_to_clean = std::mem::take(&mut *cleanup_ids.lock().unwrap());
+    for id in ids_to_clean {
+        if let Err(err) = repo.delete(id).await {
+            if !matches!(err, AppError::NotFound(_)) {
+                eprintln!("cleanup delete failed for {id}: {err:?}");
+            }
+        }
+    }
+    repo.pool().close().await;
+
+    if let Err(err) = join {
+        if err.is_panic() {
+            std::panic::resume_unwind(err.into_panic());
+        }
+        panic!("PgBouncer roundtrip task failed: {err}");
+    }
+}

@@ -227,7 +227,7 @@ async fn serve_grpc_handles_requests_and_graceful_shutdown() {
 #[ignore = "requires live PostgreSQL instance configured via DATABASE_URL"]
 async fn live_postgres_rest_to_grpc_shared_storage_roundtrip() {
     with_isolated_schema(|schema| async move {
-        let config = AppConfig {
+        let rest_config = AppConfig {
             host: "127.0.0.1".to_string(),
             port: 0,
             allowed_origins: vec![],
@@ -239,16 +239,20 @@ async fn live_postgres_rest_to_grpc_shared_storage_roundtrip() {
             db_max_connections: 4,
             db_statement_timeout_ms: 5_000,
             db_search_max_concurrency: 2,
+            db_statement_cache_capacity: 100,
+            db_run_migrations: true,
         };
+        let mut grpc_config = rest_config.clone();
+        grpc_config.db_run_migrations = false;
 
-        let rest_repo = ItemRepo::from_config(&config)
+        let rest_repo = ItemRepo::from_config(&rest_config)
             .await
             .expect("rest_repo connects to isolated postgres schema");
         if let ItemRepo::Postgres(ref pg) = rest_repo {
             schema.register_pool(pg.pool().clone());
         }
 
-        let grpc_repo = ItemRepo::from_config(&config)
+        let grpc_repo = ItemRepo::from_config(&grpc_config)
             .await
             .expect("grpc_repo connects to isolated postgres schema");
         if let ItemRepo::Postgres(ref pg) = grpc_repo {

@@ -80,11 +80,18 @@ docker compose up -d postgres
 DATABASE_URL="postgres://app:app_dev_password@127.0.0.1:5432/items" cargo run --release -p rust-api
 DATABASE_URL="postgres://app:app_dev_password@127.0.0.1:5432/items" cargo run --release -p grpc-service
 
+# 2-1) PgBouncer Transaction Pooling 모드 (다중 인스턴스 백엔드 연결 상한 제어)
+# ※ sqlx 0.8 + PgBouncer 1.21+ 조합에서는 MAX_PREPARED_STATEMENTS >= DB_STATEMENT_CACHE_CAPACITY 및 DB_RUN_MIGRATIONS=false 필수
+docker compose --profile pgbouncer up -d
+DATABASE_URL="postgres://app:app_dev_password@127.0.0.1:6432/items" DB_RUN_MIGRATIONS=false cargo run --release -p rust-api
+
 # 3) DB 어댑터 제외 빌드 (--no-default-features)
 cargo check -p rust-api --no-default-features
 
-# 4) PostgreSQL 라이브 통합 테스트 (테스트별 격리 임시 스키마 `test_<uuid>` + Panic-Safe 자동 삭제)
-DATABASE_URL="postgres://app:app_dev_password@127.0.0.1:5432/items" cargo test --workspace -- --ignored
+# 4) PostgreSQL / PgBouncer 라이브 통합 테스트 (테스트별 격리 임시 스키마 `test_<uuid>` + Panic-Safe 자동 삭제)
+DATABASE_URL="postgres://app:app_dev_password@127.0.0.1:5432/items" \
+  PGBOUNCER_URL="postgres://app:app_dev_password@127.0.0.1:6432/items" \
+  cargo test --workspace -- --ignored
 ```
 
 ### Nix Flakes 재현 가능 빌드/개발 환경
@@ -142,6 +149,8 @@ docker run -p 8080:8080 rust-api
 | `rust-api` / `grpc-service` | `DB_MAX_CONNECTIONS` | `cores * 2` (`4..=32`) | PostgreSQL 커넥션 풀 최대 연결 수 (`1..=200`, 호스트 코어 수 기반 기본값 산출) |
 | `rust-api` / `grpc-service` | `DB_STATEMENT_TIMEOUT_MS` | `5000` | PostgreSQL 세션 쿼리 타임아웃 ms (`100..=60000`, 좀비 쿼리 차단) |
 | `rust-api` / `grpc-service` | `DB_SEARCH_MAX_CONCURRENCY` | `DB_MAX_CONNECTIONS / 2` | FTS `search()` 전용 Bulkhead 세마포어 상한 (`1..=DB_MAX_CONNECTIONS`) |
+| `rust-api` / `grpc-service` | `DB_STATEMENT_CACHE_CAPACITY` | `100` | `sqlx` 커넥션별 Prepared Statement LRU 캐시 크기 (`0..=1000`, PgBouncer `MAX_PREPARED_STATEMENTS` 이하 권장) |
+| `rust-api` / `grpc-service` | `DB_RUN_MIGRATIONS` | `true` | 기동 시 SQLx 마이그레이션 실행 여부 (PgBouncer Transaction Pooling·다중 레플리카는 `false` 권장) |
 | `grpc-service` | `GRPC_HOST` / `GRPC_PORT` | `0.0.0.0` / `50051` | gRPC 서버 바인딩 호스트 및 포트 |
 
 ### 요청 예시
@@ -208,7 +217,7 @@ curl http://localhost:8080/internal/probe
 │   └── test-support/                   # [dev-dependencies 전용] DB 스키마 격리 하네스·공용 arXiv 픽스처
 ├── tests/                              # 워크스페이스 통합·설정·프로브·인메모리 저장소 테스트 (`internal/` 포함)
 │   └── integration_test.rs             # REST, API Key 인증, Keyset 페이징, RIF Shedding 통합 테스트
-├── docker-compose.yml                  # 로컬 PostgreSQL 16 서비스 정의
+├── docker-compose.yml                  # 로컬 PostgreSQL 16 + PgBouncer(--profile pgbouncer)
 ├── flake.nix                           # Nix Flakes 재현 가능 개발/빌드 환경 (`flake.lock` 포함)
 ├── Dockerfile                          # 멀티 스테이지 빌드 (보안 강화 + 자체 헬스체크)
 ├── k8s/                                # Deployment (RollingUpdate), Service, HPA (2~10 Pods)

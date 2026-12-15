@@ -13,7 +13,7 @@ use domain::{
 use jiff_sqlx::{Timestamp as SqlxTimestamp, ToSqlx as _};
 use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions, PgRow},
-    Executor as _, PgPool, Row,
+    PgPool, Row,
 };
 use tokio::sync::Semaphore;
 use uuid::Uuid;
@@ -36,6 +36,7 @@ pub struct PostgresPoolConfig {
     pub acquire_timeout: Duration,
     pub idle_timeout: Duration,
     pub statement_timeout: Duration,
+    pub statement_cache_capacity: usize,
     pub search_max_concurrency: usize,
 }
 
@@ -69,6 +70,7 @@ impl Default for PostgresPoolConfig {
             acquire_timeout: Duration::from_secs(3),
             idle_timeout: Duration::from_secs(300),
             statement_timeout: Duration::from_secs(5),
+            statement_cache_capacity: 100,
             search_max_concurrency: ((max_connections as usize) / 2).max(1),
         }
     }
@@ -80,6 +82,7 @@ pub struct PostgresItemRepository {
     pool: PgPool,
     search_semaphore: Arc<Semaphore>,
     search_acquire_timeout: Duration,
+    persist_statements: bool,
 }
 
 impl PostgresItemRepository {
@@ -89,23 +92,21 @@ impl PostgresItemRepository {
         let min_conns = config.resolved_min_connections();
         let search_concurrency = config.resolved_search_max_concurrency();
         let statement_timeout_ms = config.statement_timeout.as_millis().clamp(100, 60_000) as u64;
+        let persist_statements = config.statement_cache_capacity > 0;
 
+        // PgBouncer Transaction Pooling 환경에서 세션 상태를 오염시키는 after_connect `SET` 대신
+        // startup `options` 파라미터와 Prepared Statement 캐시 용량을 함께 전달한다.
         let connect_options = PgConnectOptions::from_str(database_url)
             .map_err(map_db_error)?
-            .application_name("rust-api");
+            .application_name("rust-api")
+            .statement_cache_capacity(config.statement_cache_capacity)
+            .options([("statement_timeout", format!("{statement_timeout_ms}ms"))]);
 
         let pool = PgPoolOptions::new()
             .max_connections(max_conns)
             .min_connections(min_conns)
             .acquire_timeout(config.acquire_timeout)
             .idle_timeout(Some(config.idle_timeout))
-            .after_connect(move |conn, _meta| {
-                let sql = format!("SET statement_timeout = '{}ms'", statement_timeout_ms);
-                Box::pin(async move {
-                    conn.execute(sql.as_str()).await?;
-                    Ok(())
-                })
-            })
             .connect_with(connect_options)
             .await
             .map_err(map_db_error)?;
@@ -114,6 +115,7 @@ impl PostgresItemRepository {
             pool,
             search_semaphore: Arc::new(Semaphore::new(search_concurrency)),
             search_acquire_timeout: config.acquire_timeout,
+            persist_statements,
         })
     }
 
@@ -124,6 +126,7 @@ impl PostgresItemRepository {
             pool,
             search_semaphore: Arc::new(Semaphore::new(defaults.resolved_search_max_concurrency())),
             search_acquire_timeout: defaults.acquire_timeout,
+            persist_statements: true,
         }
     }
 
@@ -204,6 +207,7 @@ impl ItemRepository for PostgresItemRepository {
                      ORDER BY created_at DESC, id DESC \
                      LIMIT $3",
                 )
+                .persistent(self.persist_statements)
                 .bind(cursor.created_at.to_sqlx())
                 .bind(cursor.id)
                 .bind(fetch_limit)
@@ -218,6 +222,7 @@ impl ItemRepository for PostgresItemRepository {
                      ORDER BY created_at DESC, id DESC \
                      LIMIT $1",
                 )
+                .persistent(self.persist_statements)
                 .bind(fetch_limit)
                 .fetch_all(&self.pool)
                 .await
@@ -256,6 +261,7 @@ impl ItemRepository for PostgresItemRepository {
              FROM items \
              WHERE id = $1",
         )
+        .persistent(self.persist_statements)
         .bind(id)
         .fetch_optional(&self.pool)
         .await
@@ -274,6 +280,7 @@ impl ItemRepository for PostgresItemRepository {
              VALUES ($1, $2, $3, $4) \
              RETURNING id, name, description, created_at",
         )
+        .persistent(self.persist_statements)
         .bind(item.id)
         .bind(item.title.as_str())
         .bind(item.content.as_str())
@@ -294,6 +301,7 @@ impl ItemRepository for PostgresItemRepository {
              WHERE id = $1 \
              FOR UPDATE",
         )
+        .persistent(self.persist_statements)
         .bind(id)
         .fetch_optional(&mut *tx)
         .await
@@ -312,6 +320,7 @@ impl ItemRepository for PostgresItemRepository {
              WHERE id = $1 \
              RETURNING id, name, description, created_at",
         )
+        .persistent(self.persist_statements)
         .bind(item.id)
         .bind(item.title.as_str())
         .bind(item.content.as_str())
@@ -325,6 +334,7 @@ impl ItemRepository for PostgresItemRepository {
 
     async fn delete(&self, id: Uuid) -> Result<(), AppError> {
         let result = sqlx::query("DELETE FROM items WHERE id = $1")
+            .persistent(self.persist_statements)
             .bind(id)
             .execute(&self.pool)
             .await
@@ -376,6 +386,7 @@ impl ItemRepository for PostgresItemRepository {
              ORDER BY score DESC, created_at DESC, id DESC \
              LIMIT $2",
         )
+        .persistent(self.persist_statements)
         .bind(query.query())
         .bind(limit)
         .fetch_all(&self.pool)
