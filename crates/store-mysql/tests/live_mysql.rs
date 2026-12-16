@@ -247,3 +247,31 @@ async fn live_mysql_statement_cache_zero_crud_and_search_work() {
     })
     .await;
 }
+
+#[tokio::test]
+#[ignore = "requires live MySQL 8.4 instance configured via MYSQL_URL"]
+async fn live_mysql_health_check_requires_migrated_schema() {
+    test_support::mysql::with_isolated_database(|db| async move {
+        let mut cfg = MysqlPoolConfig::with_max_connections(1);
+        cfg.min_connections = 1;
+        let repo = MysqlItemRepository::connect(&db.database_url, cfg)
+            .await
+            .expect("connect to unmigrated isolated mysql database");
+        db.register_pool(repo.pool().clone());
+
+        let unmigrated_err = repo
+            .health_check()
+            .await
+            .expect_err("readiness check must fail before items table is migrated");
+        assert!(matches!(unmigrated_err, AppError::Internal(_)));
+
+        repo.migrate()
+            .await
+            .expect("apply migrations inside isolated mysql database");
+
+        repo.health_check()
+            .await
+            .expect("readiness check passes once items table exists");
+    })
+    .await;
+}

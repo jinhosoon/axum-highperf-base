@@ -144,6 +144,8 @@ impl ItemRepo {
             Self::Memory(_) => Ok(()),
             #[cfg(feature = "postgres")]
             Self::Postgres(repo) => repo.health_check().await,
+            #[cfg(feature = "mysql")]
+            Self::Mysql(repo) => repo.health_check().await,
         }
     }
 
