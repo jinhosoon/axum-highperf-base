@@ -6,6 +6,7 @@ use rust_api::domain::{
     error::AppError,
     model::{CreateItem, Item, ScoredItem, SearchQuery},
 };
+use rust_api::http::middleware::constant_time_eq;
 use rust_api::store::ItemRepo;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -61,11 +62,42 @@ fn parse_uuid(raw: &str) -> Result<Uuid, Status> {
 #[derive(Debug, Clone)]
 pub struct GrpcItemService {
     repo: ItemRepo,
+    api_key: Option<Arc<str>>,
 }
 
 impl GrpcItemService {
     pub fn new(repo: impl Into<ItemRepo>) -> Self {
-        Self { repo: repo.into() }
+        Self::with_api_key(repo, None)
+    }
+
+    pub fn with_api_key(repo: impl Into<ItemRepo>, api_key: Option<Arc<str>>) -> Self {
+        Self {
+            repo: repo.into(),
+            api_key: api_key.filter(|k| !k.is_empty()),
+        }
+    }
+
+    fn authorize_write(&self, metadata: &tonic::metadata::MetadataMap) -> Result<(), Status> {
+        if let Some(expected) = self.api_key.as_deref() {
+            let provided = metadata
+                .get("x-api-key")
+                .and_then(|v| v.to_str().ok())
+                .or_else(|| {
+                    metadata
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.strip_prefix("Bearer "))
+                });
+
+            let is_valid = provided
+                .map(|p| constant_time_eq(p.as_bytes(), expected.as_bytes()))
+                .unwrap_or(false);
+
+            if !is_valid {
+                return Err(Status::unauthenticated("Invalid or missing API key"));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -77,6 +109,7 @@ impl ItemService for GrpcItemService {
         &self,
         request: Request<pb::CreateItemRequest>,
     ) -> Result<Response<pb::ItemReply>, Status> {
+        self.authorize_write(request.metadata())?;
         let req = request.into_inner();
         let item = self
             .repo
@@ -109,6 +142,7 @@ impl ItemService for GrpcItemService {
         &self,
         request: Request<pb::DeleteItemRequest>,
     ) -> Result<Response<pb::DeleteItemReply>, Status> {
+        self.authorize_write(request.metadata())?;
         let id = parse_uuid(&request.into_inner().id)?;
         self.repo.delete(id).await.map_err(app_error_to_status)?;
         Ok(Response::new(pb::DeleteItemReply { deleted: true }))
@@ -148,17 +182,19 @@ fn nodelay_incoming(
     })
 }
 
-/// Runs the gRPC server on an already-bound `listener` with `TCP_NODELAY` and graceful shutdown.
+/// Runs the gRPC server on an already-bound `listener` with `TCP_NODELAY`,
+/// optional `API_KEY` write protection, and graceful shutdown.
 pub async fn serve_grpc_with_listener<F>(
     listener: TcpListener,
     repo: impl Into<ItemRepo>,
+    api_key: Option<Arc<str>>,
     shutdown: F,
 ) -> Result<(), Box<dyn Error + Send + Sync>>
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     let local_addr = listener.local_addr()?;
-    let service = ItemServiceServer::new(GrpcItemService::new(repo));
+    let service = ItemServiceServer::new(GrpcItemService::with_api_key(repo, api_key));
 
     tracing::info!("🚀 gRPC server listening on {local_addr}");
     Server::builder()
@@ -168,26 +204,37 @@ where
     Ok(())
 }
 
-/// Runs the gRPC server on `bind_addr` with `TCP_NODELAY` and graceful shutdown.
+/// Runs the gRPC server on `bind_addr` with `TCP_NODELAY`, optional `API_KEY`
+/// write protection, and graceful shutdown.
 pub async fn serve_grpc<F>(
     bind_addr: SocketAddr,
     repo: impl Into<ItemRepo>,
+    api_key: Option<Arc<str>>,
     shutdown: F,
 ) -> Result<(), Box<dyn Error + Send + Sync>>
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     let listener = TcpListener::bind(bind_addr).await?;
-    serve_grpc_with_listener(listener, repo, shutdown).await
+    serve_grpc_with_listener(listener, repo, api_key, shutdown).await
 }
 
 /// Spawns a live gRPC server on an ephemeral loopback port (`127.0.0.1:0`) with `TCP_NODELAY`.
 pub async fn spawn_grpc_server(
     repo: impl Into<ItemRepo>,
 ) -> Result<(SocketAddr, JoinHandle<()>), Box<dyn Error + Send + Sync>> {
+    spawn_grpc_server_with_api_key(repo, None).await
+}
+
+/// Spawns a live gRPC server on an ephemeral loopback port (`127.0.0.1:0`) with `TCP_NODELAY`
+/// and optional `API_KEY` write protection.
+pub async fn spawn_grpc_server_with_api_key(
+    repo: impl Into<ItemRepo>,
+    api_key: Option<Arc<str>>,
+) -> Result<(SocketAddr, JoinHandle<()>), Box<dyn Error + Send + Sync>> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
-    let service = ItemServiceServer::new(GrpcItemService::new(repo));
+    let service = ItemServiceServer::new(GrpcItemService::with_api_key(repo, api_key));
     let incoming = nodelay_incoming(listener);
 
     let handle = tokio::spawn(async move {

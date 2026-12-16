@@ -89,7 +89,9 @@ DATABASE_URL="postgres://app:app_dev_password@127.0.0.1:6432/items" DB_RUN_MIGRA
 # 3) DB 어댑터 제외 빌드 (--no-default-features)
 cargo check -p rust-api --no-default-features
 
-# 4) PostgreSQL / PgBouncer 라이브 통합 테스트 (테스트별 격리 임시 스키마 `test_<uuid>` + Panic-Safe 자동 삭제)
+# 4) PostgreSQL / PgBouncer 라이브 통합 테스트
+# ※ `DATABASE_URL` 테스트는 격리 임시 스키마(`test_<uuid>`)를 자동 생성·삭제하지만,
+#   `PGBOUNCER_URL` 테스트는 PgBouncer의 `IGNORE_STARTUP_PARAMETERS=options` 제약으로 스키마 격리 없이 대상 DB에 직접 쓰기·삭제하므로 전용 테스트 DB에서 실행하세요.
 DATABASE_URL="postgres://app:app_dev_password@127.0.0.1:5432/items" \
   PGBOUNCER_URL="postgres://app:app_dev_password@127.0.0.1:6432/items" \
   cargo test --workspace -- --ignored
@@ -121,7 +123,8 @@ docker run -p 8080:8080 rust-api
 
 | Method | Endpoint | 설명 | 인증 (`API_KEY` 설정 시) |
 |---|---|---|---|
-| `GET` | `/health` | 헬스체크 (Liveness/Readiness Probe) | 불필요 |
+| `GET` | `/health` | **Liveness Probe** (프로세스/HTTP 생존 확인; DB 장애로 인한 재시작 루프 방지) | 불필요 |
+| `GET` | `/ready` | **Readiness Probe** (저장소 연결 및 `items` 스키마 준비 검증, 미준비 시 `503 Service Unavailable`) | 불필요 |
 | `GET` | `/internal/probe` | 현재 인플라이트 부하 스냅샷 (`rif`, `max_rif`, `latency_ema_us`, `completed_total`, `shed_total`) | 불필요 |
 | `GET` | `/api/items?limit=<n>&cursor=<c>` | **Keyset(Cursor) 페이징 조회** (`(created_at DESC, id DESC)`, `limit`: 1~100, 기본 20 → `ItemPage`) | 불필요 |
 | `GET` | `/api/items/search?q=<keyword>&limit=<n>` | **역색인 + Okapi BM25 랭킹 검색** (`limit`: 1~100, 기본 10) | 불필요 |
@@ -130,11 +133,13 @@ docker run -p 8080:8080 rust-api
 | `PUT` | `/api/items/{id}` | 아이템 부분 수정 (역색인 갱신) | `x-api-key` 또는 `Bearer` 토큰 |
 | `DELETE` | `/api/items/{id}` | 아이템 삭제 (역색인 정리) | `x-api-key` 또는 `Bearer` 토큰 |
 
+> **Breaking Change (`GET /api/items`)**: 무제한 `find_all`을 제거하고 Keyset 커서 페이징을 도입함에 따라, 응답 형식이 기존 `Vec<Item>` JSON 배열에서 `{ items, next_cursor, has_more }` 구조(`ItemPage`)로 변경되었습니다.
+
 ### `grpc-service` RPC (`items.v1.ItemService`)
 
-- `CreateItem (CreateItemRequest) returns (ItemReply)`
+- `CreateItem (CreateItemRequest) returns (ItemReply)` *(쓰기 RPC — `API_KEY` 설정 시 `x-api-key` 또는 `authorization: Bearer <token>` 메타데이터 필수, 미인증 시 `Unauthenticated`)*
 - `GetItem (GetItemRequest) returns (ItemReply)`
-- `DeleteItem (DeleteItemRequest) returns (DeleteItemReply)`
+- `DeleteItem (DeleteItemRequest) returns (DeleteItemReply)` *(쓰기 RPC — `API_KEY` 설정 시 메타데이터 필수)*
 - `SearchItemsStream (SearchItemsRequest) returns (stream ScoredItemReply)`
 
 ### 환경변수 설정
@@ -143,7 +148,7 @@ docker run -p 8080:8080 rust-api
 |---|---|---|---|
 | `rust-api` | `RUST_LOG` | `rust_api=debug,grpc_service=info,store_postgres=info,tower_http=debug` | 로그 레벨 필터 |
 | `rust-api` | `ALLOWED_ORIGINS` | *(미설정 시 로컬 기본 오리진)* | 허용할 CORS Origin 목록 (쉼표 구분) |
-| `rust-api` | `API_KEY` | *(미설정 시 비활성화)* | 쓰기 요청(`POST`/`PUT`/`DELETE`) 보호용 API 키 |
+| `rust-api` / `grpc-service` | `API_KEY` | *(미설정 시 비활성화)* | REST(`POST`/`PUT`/`DELETE`) 및 gRPC(`CreateItem`/`DeleteItem`) 쓰기 보호용 API 키 |
 | `rust-api` | `MAX_CONCURRENCY` | `1024` | RIF 백프레셔 / `503` Load Shedding 임계치 (`Semaphore::MAX_PERMITS` 상한 검증) |
 | `rust-api` | `MAX_IN_MEMORY_ITEMS` | `50000` | 인메모리 어댑터 최대 저장 항목 수 |
 | `rust-api` / `grpc-service` | `DATABASE_URL` | *(미설정 시 InMemory)* | PostgreSQL 접속 URI (설정 시 `PostgresItemRepository` 활성화 및 자동 마이그레이션) |

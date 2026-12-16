@@ -19,11 +19,13 @@ async fn main() {
     let repo = ItemRepo::from_config(&config)
         .await
         .expect("Failed to initialize item repository");
+    let api_key_protected = config.api_key.as_deref().is_some_and(|k| !k.is_empty());
     tracing::info!(
         backend = repo.backend_name(),
+        api_key_protected,
         "gRPC storage adapter initialized"
     );
-    grpc_service::serve_grpc(addr, repo, telemetry::shutdown_signal())
+    grpc_service::serve_grpc(addr, repo, config.api_key, telemetry::shutdown_signal())
         .await
         .expect("gRPC server exited with error");
 }

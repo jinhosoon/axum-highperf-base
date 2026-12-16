@@ -18,7 +18,8 @@ use tower_http::{compression::CompressionLayer, trace::TraceLayer};
 use crate::config::AppConfig;
 use crate::store::ItemRepo;
 use handler::{
-    create_item, delete_item, get_item, health_check, list_items, search_items, update_item,
+    create_item, delete_item, get_item, health_check, list_items, readiness_check, search_items,
+    update_item,
 };
 use middleware::{api_key_auth, build_cors_layer};
 use probe::{probe_handler, rif_load_shedding, LoadTracker};
@@ -54,6 +55,7 @@ pub fn create_router(repo: impl Into<ItemRepo>, config: &AppConfig) -> Router {
 
     Router::new()
         .route("/health", get(health_check))
+        .route("/ready", get(readiness_check))
         .merge(api_routes)
         .with_state(repo.into())
         .merge(probe_route)

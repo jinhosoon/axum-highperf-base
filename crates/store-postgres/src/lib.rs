@@ -145,9 +145,10 @@ impl PostgresItemRepository {
         })
     }
 
-    /// 데이터베이스 헬스 체크 (`SELECT 1`)
+    /// 데이터베이스 연결 및 `items` 스키마 준비 상태 체크 (`SELECT 1 FROM items LIMIT 0`)
     pub async fn health_check(&self) -> Result<(), AppError> {
-        sqlx::query("SELECT 1")
+        sqlx::query("SELECT 1 FROM items LIMIT 0")
+            .persistent(self.persist_statements)
             .execute(&self.pool)
             .await
             .map_err(map_db_error)?;

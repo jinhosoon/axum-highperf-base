@@ -347,6 +347,34 @@ async fn live_postgres_statement_cache_zero_crud_and_search_work() {
 }
 
 #[tokio::test]
+#[ignore = "requires live PostgreSQL instance configured via DATABASE_URL"]
+async fn live_postgres_health_check_requires_migrated_schema() {
+    test_support::postgres::with_isolated_schema(|schema| async move {
+        let mut cfg = PostgresPoolConfig::with_max_connections(1);
+        cfg.min_connections = 1;
+        let repo = PostgresItemRepository::connect(&schema.database_url, cfg)
+            .await
+            .expect("connect to unmigrated isolated postgres schema");
+        schema.register_pool(repo.pool().clone());
+
+        let unmigrated_err = repo
+            .health_check()
+            .await
+            .expect_err("readiness check must fail before items table is migrated");
+        assert!(matches!(unmigrated_err, AppError::Internal(_)));
+
+        repo.migrate()
+            .await
+            .expect("apply migrations inside isolated schema");
+
+        repo.health_check()
+            .await
+            .expect("readiness check passes once items table exists");
+    })
+    .await;
+}
+
+#[tokio::test]
 #[ignore = "requires live PgBouncer instance configured via PGBOUNCER_URL"]
 async fn live_pgbouncer_transaction_pooling_roundtrip() {
     let Ok(pgbouncer_url) = std::env::var("PGBOUNCER_URL") else {

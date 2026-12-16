@@ -29,12 +29,38 @@ pub struct ListParams {
 
 // ─── Health Check ────────────────────────────────────────────
 
-/// 헬스체크 엔드포인트 (Liveness / Readiness Probe)
+/// Liveness 프로브 엔드포인트 (프로세스/HTTP 생존 확인; DB 장애로 인한 불필요한 재시작 루프 방지)
 pub async fn health_check() -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "status": "healthy",
         "timestamp": Timestamp::now().to_string(),
     }))
+}
+
+/// Readiness 프로브 엔드포인트 (저장소 연결 및 `items` 스키마 준비 상태 검증)
+pub async fn readiness_check(State(repo): State<ItemRepo>) -> (StatusCode, Json<serde_json::Value>) {
+    let timestamp = Timestamp::now().to_string();
+    match repo.health_check().await {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "ready",
+                "backend": repo.backend_name(),
+                "timestamp": timestamp,
+            })),
+        ),
+        Err(err) => {
+            tracing::warn!(error = %err, backend = repo.backend_name(), "readiness probe failed");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "status": "not_ready",
+                    "backend": repo.backend_name(),
+                    "timestamp": timestamp,
+                })),
+            )
+        }
+    }
 }
 
 // ─── CRUD & Search Handlers (`enum ItemRepo` 닫힌 다형성) ────

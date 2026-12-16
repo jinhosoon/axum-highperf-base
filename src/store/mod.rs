@@ -74,6 +74,14 @@ impl ItemRepo {
         }
     }
 
+    pub async fn health_check(&self) -> Result<(), AppError> {
+        match self {
+            Self::Memory(_) => Ok(()),
+            #[cfg(feature = "postgres")]
+            Self::Postgres(repo) => repo.health_check().await,
+        }
+    }
+
     pub async fn find_page(&self, query: PageQuery) -> Result<ItemPage, AppError> {
         match self {
             Self::Memory(repo) => repo.find_page(query).await,

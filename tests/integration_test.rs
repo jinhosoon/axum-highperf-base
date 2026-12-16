@@ -45,6 +45,35 @@ async fn healthcheck_probe_and_router_work_end_to_end() {
 
     let app = create_router(ItemRepo::in_memory(), &config);
 
+    let ready_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/ready")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ready_res.status(), StatusCode::OK);
+    let ready_json = read_json(ready_res.into_body()).await;
+    assert_eq!(ready_json["status"].as_str().unwrap(), "ready");
+    assert_eq!(ready_json["backend"].as_str().unwrap(), "InMemory");
+
+    let health_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health_res.status(), StatusCode::OK);
+    let health_json = read_json(health_res.into_body()).await;
+    assert_eq!(health_json["status"].as_str().unwrap(), "healthy");
+
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
