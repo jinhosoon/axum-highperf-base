@@ -155,7 +155,7 @@ docker run -p 8080:8080 rust-api
 
 | 서비스 | 환경변수 | 기본값 | 설명 |
 |---|---|---|---|
-| `rust-api` | `RUST_LOG` | `rust_api=debug,grpc_service=info,store_postgres=info,tower_http=debug` | 로그 레벨 필터 |
+| `rust-api` | `RUST_LOG` | `rust_api=debug,grpc_service=info,store_postgres=info,store_mysql=info,tower_http=debug` | 로그 레벨 필터 |
 | `rust-api` | `ALLOWED_ORIGINS` | *(미설정 시 로컬 기본 오리진)* | 허용할 CORS Origin 목록 (쉼표 구분) |
 | `rust-api` / `grpc-service` | `API_KEY` | *(미설정 시 비활성화)* | REST(`POST`/`PUT`/`DELETE`) 및 gRPC(`CreateItem`/`DeleteItem`) 쓰기 보호용 API 키 |
 | `rust-api` | `MAX_CONCURRENCY` | `1024` | RIF 백프레셔 / `503` Load Shedding 임계치 (`Semaphore::MAX_PERMITS` 상한 검증) |

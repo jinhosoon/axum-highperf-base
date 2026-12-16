@@ -439,9 +439,9 @@ impl ItemRepository for MysqlItemRepository {
     }
 
     async fn search(&self, query: SearchQuery) -> Result<Vec<ScoredItem>, AppError> {
-        let _search_permit = match tokio::time::timeout(
+        let permit = match tokio::time::timeout(
             self.search_acquire_timeout,
-            self.search_semaphore.acquire(),
+            Arc::clone(&self.search_semaphore).acquire_owned(),
         )
         .await
         {
@@ -468,35 +468,46 @@ impl ItemRepository for MysqlItemRepository {
 
         let limit = i64::try_from(query.limit())
             .map_err(|_| AppError::BadRequest("Search limit out of range".to_string()))?;
+        let pool = self.pool.clone();
+        let persist_statements = self.persist_statements;
 
-        let rows = sqlx::query(
-            "SELECT \
-                 id, \
-                 name, \
-                 description, \
-                 created_at, \
-                 CAST(MATCH(name, description) AGAINST (? IN BOOLEAN MODE) AS DOUBLE) AS score \
-             FROM items \
-             WHERE MATCH(name, description) AGAINST (? IN BOOLEAN MODE) \
-             ORDER BY score DESC, created_at DESC, id DESC \
-             LIMIT ?",
-        )
-        .persistent(self.persist_statements)
-        .bind(&boolean_query)
-        .bind(&boolean_query)
-        .bind(limit)
-        .fetch_all(&self.pool)
+        // 호출자 Future가 취소(drop)되어도 MySQL 쿼리가 끝날 때까지 OwnedSemaphorePermit과 풀 커넥션 수명을 묶는다.
+        tokio::spawn(async move {
+            let _search_permit = permit;
+            let rows = sqlx::query(
+                "SELECT \
+                     id, \
+                     name, \
+                     description, \
+                     created_at, \
+                     CAST(MATCH(name, description) AGAINST (? IN BOOLEAN MODE) AS DOUBLE) AS score \
+                 FROM items \
+                 WHERE MATCH(name, description) AGAINST (? IN BOOLEAN MODE) \
+                 ORDER BY score DESC, created_at DESC, id DESC \
+                 LIMIT ?",
+            )
+            .persistent(persist_statements)
+            .bind(&boolean_query)
+            .bind(&boolean_query)
+            .bind(limit)
+            .fetch_all(&pool)
+            .await
+            .map_err(map_db_error)?;
+
+            let mut results = Vec::with_capacity(rows.len());
+            for row in &rows {
+                let item = Arc::new(row_to_item(row)?);
+                let score: f64 = row.try_get("score").map_err(map_db_error)?;
+                results.push(ScoredItem { item, score });
+            }
+
+            Ok(results)
+        })
         .await
-        .map_err(map_db_error)?;
-
-        let mut results = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let item = Arc::new(row_to_item(row)?);
-            let score: f64 = row.try_get("score").map_err(map_db_error)?;
-            results.push(ScoredItem { item, score });
-        }
-
-        Ok(results)
+        .map_err(|err| {
+            tracing::error!(error = %err, "mysql search task failed unexpectedly");
+            AppError::Internal("Database operation failed".to_string())
+        })?
     }
 }
 
