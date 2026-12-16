@@ -70,7 +70,7 @@ where
         opened_pools: Arc::clone(&opened_pools),
     };
 
-    let join = tokio::spawn(test_fn(ctx)).await;
+    let join = tokio::spawn(async move { test_fn(ctx).await }).await;
 
     let pools = std::mem::take(&mut *opened_pools.lock().unwrap_or_else(|e| e.into_inner()));
     for pool in pools {

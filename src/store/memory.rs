@@ -358,10 +358,8 @@ impl InMemoryItemRepository {
 
 impl ItemRepository for InMemoryItemRepository {
     async fn find_page(&self, query: PageQuery) -> Result<ItemPage, AppError> {
-        let candidate_ids = {
-            let idx = self.index.read().await;
-            idx.page_ids(query.cursor(), query.limit() + 1)
-        };
+        let idx = self.index.read().await;
+        let candidate_ids = idx.page_ids(query.cursor(), query.limit() + 1);
 
         let has_more = candidate_ids.len() > query.limit();
         let mut items = Vec::with_capacity(query.limit().min(candidate_ids.len()));
@@ -371,6 +369,7 @@ impl ItemRepository for InMemoryItemRepository {
                 items.push(Arc::clone(item));
             }
         }
+        drop(idx);
 
         let next_cursor = if has_more {
             items.last().map(|it| {

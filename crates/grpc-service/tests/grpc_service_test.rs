@@ -1,8 +1,6 @@
-use std::net::TcpListener as StdTcpListener;
-
 use grpc_service::{
-    app_error_to_status, pb, pb::item_service_client::ItemServiceClient, serve_grpc,
-    spawn_grpc_server,
+    app_error_to_status, pb, pb::item_service_client::ItemServiceClient,
+    serve_grpc_with_listener, spawn_grpc_server,
 };
 use rust_api::{
     domain::{
@@ -12,6 +10,7 @@ use rust_api::{
     AppConfig, ItemRepo,
 };
 use test_support::{fixtures::REAL_ARXIV_PAPERS, postgres::with_isolated_schema};
+use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tonic::Code;
@@ -187,17 +186,18 @@ fn app_error_to_status_maps_all_variants_and_masks_internal() {
 
 #[tokio::test]
 async fn serve_grpc_handles_requests_and_graceful_shutdown() {
-    let probe_listener = StdTcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    let addr = probe_listener.local_addr().unwrap();
-    drop(probe_listener);
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().unwrap();
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let server_handle = tokio::spawn(async move {
-        serve_grpc(addr, ItemRepo::in_memory(), async move {
+        serve_grpc_with_listener(listener, ItemRepo::in_memory(), async move {
             let _ = shutdown_rx.await;
         })
         .await
-        .expect("serve_grpc exits cleanly on shutdown");
+        .expect("serve_grpc_with_listener exits cleanly on shutdown");
     });
 
     let mut client = None;

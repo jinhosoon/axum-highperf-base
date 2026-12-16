@@ -382,12 +382,12 @@ async fn live_pgbouncer_transaction_pooling_roundtrip() {
                 let (title, content) = REAL_ARXIV_PAPERS[task_idx % REAL_ARXIV_PAPERS.len()];
                 let created = task_repo
                     .create(CreateItem {
-                        title: format!("{title} [pgbouncer-{task_idx}]"),
+                        title: format!("{title} quantum [pgbouncer-{task_idx}]"),
                         content: content.to_string(),
                     })
                     .await
                     .expect("create via PgBouncer");
-                task_ids.lock().unwrap().push(created.id);
+                task_ids.lock().unwrap_or_else(|e| e.into_inner()).push(created.id);
 
                 let fetched = task_repo
                     .find_by_id(created.id)
@@ -400,7 +400,7 @@ async fn live_pgbouncer_transaction_pooling_roundtrip() {
                     .update(
                         created.id,
                         UpdateItem {
-                            title: Some(format!("{title} [pgbouncer-updated-{task_idx}]")),
+                            title: Some(format!("{title} quantum [pgbouncer-updated-{task_idx}]")),
                             content: None,
                         },
                     )
@@ -435,13 +435,24 @@ async fn live_pgbouncer_transaction_pooling_roundtrip() {
             }));
         }
 
+        let mut first_err: Option<tokio::task::JoinError> = None;
         for h in handles {
-            h.await.expect("PgBouncer concurrent task completed");
+            if let Err(err) = h.await {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            if err.is_panic() {
+                std::panic::resume_unwind(err.into_panic());
+            }
+            panic!("PgBouncer concurrent task failed: {err}");
         }
     })
     .await;
 
-    let ids_to_clean = std::mem::take(&mut *cleanup_ids.lock().unwrap());
+    let ids_to_clean = std::mem::take(&mut *cleanup_ids.lock().unwrap_or_else(|e| e.into_inner()));
     for id in ids_to_clean {
         if let Err(err) = repo.delete(id).await {
             if !matches!(err, AppError::NotFound(_)) {

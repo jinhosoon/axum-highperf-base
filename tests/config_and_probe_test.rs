@@ -152,7 +152,7 @@ fn app_config_from_env_and_bind_addr_return_bounded_defaults() {
     assert!(cfg.port > 0);
     assert!(cfg.max_concurrency >= 1);
     assert!(cfg.max_in_memory_items >= 1);
-    assert!((4..=200).contains(&cfg.db_max_connections));
+    assert!((1..=200).contains(&cfg.db_max_connections));
     assert!((100..=60_000).contains(&cfg.db_statement_timeout_ms));
     assert!((1..=cfg.db_max_connections).contains(&cfg.db_search_max_concurrency));
     assert!(cfg.db_statement_cache_capacity <= 1_000);

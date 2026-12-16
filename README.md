@@ -82,6 +82,7 @@ DATABASE_URL="postgres://app:app_dev_password@127.0.0.1:5432/items" cargo run --
 
 # 2-1) PgBouncer Transaction Pooling 모드 (다중 인스턴스 백엔드 연결 상한 제어)
 # ※ sqlx 0.8 + PgBouncer 1.21+ 조합에서는 MAX_PREPARED_STATEMENTS >= DB_STATEMENT_CACHE_CAPACITY 및 DB_RUN_MIGRATIONS=false 필수
+# ※ PgBouncer는 startup `options`를 무시(IGNORE_STARTUP_PARAMETERS=options)하므로 타임아웃은 PG 서버/Role 기본값(-c statement_timeout=5000) + PgBouncer QUERY_TIMEOUT=6으로 제어
 docker compose --profile pgbouncer up -d
 DATABASE_URL="postgres://app:app_dev_password@127.0.0.1:6432/items" DB_RUN_MIGRATIONS=false cargo run --release -p rust-api
 
@@ -140,14 +141,14 @@ docker run -p 8080:8080 rust-api
 
 | 서비스 | 환경변수 | 기본값 | 설명 |
 |---|---|---|---|
-| `rust-api` | `RUST_LOG` | `rust_api=debug,grpc_service=info,tower_http=debug` | 로그 레벨 필터 |
+| `rust-api` | `RUST_LOG` | `rust_api=debug,grpc_service=info,store_postgres=info,tower_http=debug` | 로그 레벨 필터 |
 | `rust-api` | `ALLOWED_ORIGINS` | *(미설정 시 로컬 기본 오리진)* | 허용할 CORS Origin 목록 (쉼표 구분) |
 | `rust-api` | `API_KEY` | *(미설정 시 비활성화)* | 쓰기 요청(`POST`/`PUT`/`DELETE`) 보호용 API 키 |
 | `rust-api` | `MAX_CONCURRENCY` | `1024` | RIF 백프레셔 / `503` Load Shedding 임계치 (`Semaphore::MAX_PERMITS` 상한 검증) |
 | `rust-api` | `MAX_IN_MEMORY_ITEMS` | `50000` | 인메모리 어댑터 최대 저장 항목 수 |
 | `rust-api` / `grpc-service` | `DATABASE_URL` | *(미설정 시 InMemory)* | PostgreSQL 접속 URI (설정 시 `PostgresItemRepository` 활성화 및 자동 마이그레이션) |
 | `rust-api` / `grpc-service` | `DB_MAX_CONNECTIONS` | `cores * 2` (`4..=32`) | PostgreSQL 커넥션 풀 최대 연결 수 (`1..=200`, 호스트 코어 수 기반 기본값 산출) |
-| `rust-api` / `grpc-service` | `DB_STATEMENT_TIMEOUT_MS` | `5000` | PostgreSQL 세션 쿼리 타임아웃 ms (`100..=60000`, 좀비 쿼리 차단) |
+| `rust-api` / `grpc-service` | `DB_STATEMENT_TIMEOUT_MS` | `5000` | PostgreSQL 세션 쿼리 타임아웃 ms (`100..=60000`, Direct PG는 startup `options` 적용; PgBouncer 경유 시 `IGNORE_STARTUP_PARAMETERS=options`로 인해 PG 서버/Role 기본값 + `QUERY_TIMEOUT` 백스톱 사용) |
 | `rust-api` / `grpc-service` | `DB_SEARCH_MAX_CONCURRENCY` | `DB_MAX_CONNECTIONS / 2` | FTS `search()` 전용 Bulkhead 세마포어 상한 (`1..=DB_MAX_CONNECTIONS`) |
 | `rust-api` / `grpc-service` | `DB_STATEMENT_CACHE_CAPACITY` | `100` | `sqlx` 커넥션별 Prepared Statement LRU 캐시 크기 (`0..=1000`, PgBouncer `MAX_PREPARED_STATEMENTS` 이하 권장) |
 | `rust-api` / `grpc-service` | `DB_RUN_MIGRATIONS` | `true` | 기동 시 SQLx 마이그레이션 실행 여부 (PgBouncer Transaction Pooling·다중 레플리카는 `false` 권장) |

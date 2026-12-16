@@ -148,6 +148,26 @@ fn nodelay_incoming(
     })
 }
 
+/// Runs the gRPC server on an already-bound `listener` with `TCP_NODELAY` and graceful shutdown.
+pub async fn serve_grpc_with_listener<F>(
+    listener: TcpListener,
+    repo: impl Into<ItemRepo>,
+    shutdown: F,
+) -> Result<(), Box<dyn Error + Send + Sync>>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let local_addr = listener.local_addr()?;
+    let service = ItemServiceServer::new(GrpcItemService::new(repo));
+
+    tracing::info!("🚀 gRPC server listening on {local_addr}");
+    Server::builder()
+        .add_service(service)
+        .serve_with_incoming_shutdown(nodelay_incoming(listener), shutdown)
+        .await?;
+    Ok(())
+}
+
 /// Runs the gRPC server on `bind_addr` with `TCP_NODELAY` and graceful shutdown.
 pub async fn serve_grpc<F>(
     bind_addr: SocketAddr,
@@ -158,15 +178,7 @@ where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     let listener = TcpListener::bind(bind_addr).await?;
-    let local_addr = listener.local_addr()?;
-    let service = ItemServiceServer::new(GrpcItemService::new(repo));
-
-    tracing::info!("🚀 gRPC server listening on {local_addr}");
-    Server::builder()
-        .add_service(service)
-        .serve_with_incoming_shutdown(nodelay_incoming(listener), shutdown)
-        .await?;
-    Ok(())
+    serve_grpc_with_listener(listener, repo, shutdown).await
 }
 
 /// Spawns a live gRPC server on an ephemeral loopback port (`127.0.0.1:0`) with `TCP_NODELAY`.

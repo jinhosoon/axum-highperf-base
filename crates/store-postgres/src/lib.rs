@@ -94,8 +94,10 @@ impl PostgresItemRepository {
         let statement_timeout_ms = config.statement_timeout.as_millis().clamp(100, 60_000) as u64;
         let persist_statements = config.statement_cache_capacity > 0;
 
-        // PgBouncer Transaction Pooling 환경에서 세션 상태를 오염시키는 after_connect `SET` 대신
-        // startup `options` 파라미터와 Prepared Statement 캐시 용량을 함께 전달한다.
+        // Direct PostgreSQL 연결에서는 startup `options` 파라미터로 `statement_timeout`을 전달한다.
+        // 반면 PgBouncer Transaction Pooling(`IGNORE_STARTUP_PARAMETERS=options`)은 세션 상태 오염을 막기 위해
+        // startup `options`를 무시하므로, 추가 RTT 없이 PG 서버/Role 기본값(`-c statement_timeout` 또는 `ALTER ROLE`)과
+        // PgBouncer `QUERY_TIMEOUT` 2차 백스톱으로 타임아웃을 제어한다.
         let connect_options = PgConnectOptions::from_str(database_url)
             .map_err(map_db_error)?
             .application_name("rust-api")
@@ -348,9 +350,9 @@ impl ItemRepository for PostgresItemRepository {
     }
 
     async fn search(&self, query: SearchQuery) -> Result<Vec<ScoredItem>, AppError> {
-        let _search_permit = match tokio::time::timeout(
+        let permit = match tokio::time::timeout(
             self.search_acquire_timeout,
-            self.search_semaphore.acquire(),
+            Arc::clone(&self.search_semaphore).acquire_owned(),
         )
         .await
         {
@@ -373,34 +375,45 @@ impl ItemRepository for PostgresItemRepository {
 
         let limit = i64::try_from(query.limit())
             .map_err(|_| AppError::BadRequest("Search limit out of range".to_string()))?;
+        let pool = self.pool.clone();
+        let persist_statements = self.persist_statements;
 
-        let rows = sqlx::query(
-            "SELECT \
-                 id, \
-                 name, \
-                 description, \
-                 created_at, \
-                 ts_rank(search_tsv, websearch_to_tsquery('english', $1), 1)::float8 AS score \
-             FROM items \
-             WHERE search_tsv @@ websearch_to_tsquery('english', $1) \
-             ORDER BY score DESC, created_at DESC, id DESC \
-             LIMIT $2",
-        )
-        .persistent(self.persist_statements)
-        .bind(query.query())
-        .bind(limit)
-        .fetch_all(&self.pool)
+        // 호출자 Future가 취소(drop)되어도 DB 쿼리가 끝날 때까지 OwnedSemaphorePermit과 풀 커넥션 수명을 묶는다.
+        tokio::spawn(async move {
+            let _search_permit = permit;
+            let rows = sqlx::query(
+                "SELECT \
+                     id, \
+                     name, \
+                     description, \
+                     created_at, \
+                     ts_rank(search_tsv, websearch_to_tsquery('english', $1), 1)::float8 AS score \
+                 FROM items \
+                 WHERE search_tsv @@ websearch_to_tsquery('english', $1) \
+                 ORDER BY score DESC, created_at DESC, id DESC \
+                 LIMIT $2",
+            )
+            .persistent(persist_statements)
+            .bind(query.query())
+            .bind(limit)
+            .fetch_all(&pool)
+            .await
+            .map_err(map_db_error)?;
+
+            let mut results = Vec::with_capacity(rows.len());
+            for row in &rows {
+                let item = Arc::new(row_to_item(row)?);
+                let score: f64 = row.try_get("score").map_err(map_db_error)?;
+                results.push(ScoredItem { item, score });
+            }
+
+            Ok(results)
+        })
         .await
-        .map_err(map_db_error)?;
-
-        let mut results = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let item = Arc::new(row_to_item(row)?);
-            let score: f64 = row.try_get("score").map_err(map_db_error)?;
-            results.push(ScoredItem { item, score });
-        }
-
-        Ok(results)
+        .map_err(|err| {
+            tracing::error!(error = %err, "postgres search task failed unexpectedly");
+            AppError::Internal("Database operation failed".to_string())
+        })?
     }
 }
 

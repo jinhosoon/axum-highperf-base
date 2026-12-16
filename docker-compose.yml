@@ -18,6 +18,8 @@ services:
         "effective_cache_size=768MB",
         "-c",
         "default_toast_compression=lz4",
+        "-c",
+        "statement_timeout=5000",
       ]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U app -d items"]
@@ -52,7 +54,7 @@ services:
       AUTH_TYPE: "scram-sha-256"
       ADMIN_USERS: "app"
       STATS_USERS: "app"
-      QUERY_TIMEOUT: "5"
+      QUERY_TIMEOUT: "6"
     ports:
       - "127.0.0.1:6432:6432"
     healthcheck:
