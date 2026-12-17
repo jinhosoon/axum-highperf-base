@@ -10,6 +10,7 @@ use tokio::net::TcpListener;
 use tower::ServiceExt;
 
 use rust_api::{create_router, run_healthcheck, AppConfig, ItemRepo};
+use test_support::fixtures::REAL_ARXIV_PAPERS;
 
 fn test_config(api_key: Option<&str>) -> AppConfig {
     AppConfig {
@@ -18,7 +19,14 @@ fn test_config(api_key: Option<&str>) -> AppConfig {
         allowed_origins: vec![],
         api_key: api_key.map(Arc::from),
         max_concurrency: 128,
+        max_in_memory_items: 50_000,
         request_timeout_secs: 5,
+        database_url: None,
+        db_max_connections: 12,
+        db_statement_timeout_ms: 5_000,
+        db_search_max_concurrency: 6,
+        db_statement_cache_capacity: 100,
+        db_run_migrations: true,
     }
 }
 
@@ -36,6 +44,35 @@ async fn healthcheck_probe_and_router_work_end_to_end() {
     config.port = port;
 
     let app = create_router(ItemRepo::in_memory(), &config);
+
+    let ready_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/ready")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ready_res.status(), StatusCode::OK);
+    let ready_json = read_json(ready_res.into_body()).await;
+    assert_eq!(ready_json["status"].as_str().unwrap(), "ready");
+    assert_eq!(ready_json["backend"].as_str().unwrap(), "InMemory");
+
+    let health_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health_res.status(), StatusCode::OK);
+    let health_json = read_json(health_res.into_body()).await;
+    assert_eq!(health_json["status"].as_str().unwrap(), "healthy");
 
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
@@ -102,6 +139,22 @@ async fn api_key_auth_enforces_constant_time_check() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 
+    // 3-2. 다른 길이/잘못된 Bearer 토큰 거부 -> 401 (`constant_time_eq` 길이 분기 포함)
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/items")
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer short")
+                .body(Body::from(payload.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
     // 4. 쓰기(POST) 시 올바른 x-api-key -> 201
     let res = app
         .clone()
@@ -132,6 +185,29 @@ async fn api_key_auth_enforces_constant_time_check() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::CREATED);
+
+    // 6. 명시적 ALLOWED_ORIGINS 설정 시 해당 Origin CORS 헤더 반환 검증
+    let mut cors_cfg = test_config(None);
+    cors_cfg.allowed_origins = vec!["https://allowed.example".to_string()];
+    let cors_app = create_router(ItemRepo::in_memory(), &cors_cfg);
+    let cors_res = cors_app
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .header("origin", "https://allowed.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cors_res.status(), StatusCode::OK);
+    assert_eq!(
+        cors_res
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("https://allowed.example")
+    );
 }
 
 #[tokio::test]
@@ -210,6 +286,33 @@ async fn crud_and_bm25_search_pipeline_work_end_to_end() {
     // 제목 + 본문 모두 매칭된 1번 문서가 1순위여야 함
     assert_eq!(hits_arr[0]["item"]["id"].as_str().unwrap(), created_ids[0]);
     assert!(hits_arr[0]["score"].as_f64().unwrap() > hits_arr[1]["score"].as_f64().unwrap());
+
+    // 3-1. 단건 조회 (`GET /api/items/{id}`) 정상 200 및 미존재 UUID 404 검증
+    let get_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/items/{}", created_ids[0]))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_res.status(), StatusCode::OK);
+    let fetched_body = read_json(get_res.into_body()).await;
+    assert_eq!(fetched_body["id"].as_str().unwrap(), created_ids[0]);
+
+    let missing_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/items/00000000-0000-0000-0000-000000000000")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_res.status(), StatusCode::NOT_FOUND);
 
     // 4. 수정(PUT) 후 역색인 갱신 확인
     let update_res = app
@@ -352,4 +455,72 @@ async fn internal_probe_and_rif_load_shedding_work() {
     let snap_after = read_json(probe_after.into_body()).await;
     assert_eq!(snap_after["rif"].as_u64().unwrap(), 0);
     assert!(snap_after["shed_total"].as_u64().unwrap() >= 1);
+}
+
+#[tokio::test]
+async fn keyset_pagination_api_validates_cursor_and_traverses_pages() {
+    let app = create_router(ItemRepo::in_memory(), &test_config(None));
+
+    for (title, content) in REAL_ARXIV_PAPERS {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/items")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"title": title, "content": content}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+    }
+
+    // Invalid bounds & malformed cursor -> 400 Bad Request
+    for bad_uri in [
+        "/api/items?limit=0",
+        "/api/items?limit=101",
+        "/api/items?limit=10&cursor=malformed_cursor",
+    ] {
+        let bad_res = app
+            .clone()
+            .oneshot(Request::builder().uri(bad_uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(bad_res.status(), StatusCode::BAD_REQUEST, "uri={bad_uri}");
+    }
+
+    // Traverse all 5 items across 3 pages (limit=2 -> 2 + 2 + 1)
+    let mut collected_ids = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let uri = match &cursor {
+            Some(c) => format!("/api/items?limit=2&cursor={c}"),
+            None => "/api/items?limit=2".to_string(),
+        };
+        let res = app
+            .clone()
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let page = read_json(res.into_body()).await;
+        for item in page["items"].as_array().unwrap() {
+            collected_ids.push(item["id"].as_str().unwrap().to_string());
+        }
+        let has_more = page["has_more"].as_bool().unwrap();
+        cursor = page["next_cursor"].as_str().map(|s| s.to_string());
+        if !has_more {
+            assert!(cursor.is_none());
+            break;
+        }
+        assert!(cursor.is_some());
+    }
+
+    assert_eq!(collected_ids.len(), 5);
+    let unique: std::collections::HashSet<&String> = collected_ids.iter().collect();
+    assert_eq!(unique.len(), 5);
 }

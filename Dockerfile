@@ -7,18 +7,28 @@ WORKDIR /app
 
 # 의존성 캐싱: 워크스페이스 Cargo.toml/lock만 먼저 복사하여 레이어 캐시 활용
 COPY Cargo.toml Cargo.lock* ./
+COPY crates/domain/Cargo.toml ./crates/domain/Cargo.toml
+COPY crates/store-postgres/Cargo.toml ./crates/store-postgres/Cargo.toml
 COPY crates/grpc-service/Cargo.toml ./crates/grpc-service/Cargo.toml
-RUN mkdir -p src crates/grpc-service/src && \
+COPY crates/test-support/Cargo.toml ./crates/test-support/Cargo.toml
+RUN mkdir -p src crates/domain/src crates/store-postgres/src crates/grpc-service/src crates/test-support/src && \
     echo "" > src/lib.rs && \
     echo "fn main() {}" > src/main.rs && \
+    echo "" > crates/domain/src/lib.rs && \
+    echo "" > crates/store-postgres/src/lib.rs && \
     echo "" > crates/grpc-service/src/lib.rs && \
     echo "fn main() {}" > crates/grpc-service/src/main.rs && \
+    echo "" > crates/test-support/src/lib.rs && \
     cargo build --release -p rust-api && \
-    rm -rf src
+    rm -rf src crates/domain/src crates/store-postgres/src
 
 # 실제 소스 복사 후 빌드
+COPY crates/domain/src ./crates/domain/src
+COPY crates/store-postgres/build.rs ./crates/store-postgres/build.rs
+COPY crates/store-postgres/migrations ./crates/store-postgres/migrations
+COPY crates/store-postgres/src ./crates/store-postgres/src
 COPY src ./src
-RUN touch src/lib.rs src/main.rs && cargo build --release -p rust-api
+RUN touch crates/domain/src/lib.rs crates/store-postgres/src/lib.rs src/lib.rs src/main.rs && cargo build --release -p rust-api
 
 # ──────────────────────────────────────────────
 # Stage 2: Runtime (경량 + 보안)

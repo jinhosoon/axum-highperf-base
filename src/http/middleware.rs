@@ -9,6 +9,7 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::config::AppConfig;
 use crate::domain::error::AppError;
+use crate::http::error::HttpError;
 
 /// ALLOWED_ORIGINS 설정을 기반으로 최소 권한 CORS 레이어 생성
 pub fn build_cors_layer(config: &AppConfig) -> CorsLayer {
@@ -38,7 +39,7 @@ pub fn build_cors_layer(config: &AppConfig) -> CorsLayer {
 }
 
 /// 상수 시간(Constant-time) 바이트 비교로 타이밍 공격 방지
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -53,7 +54,7 @@ pub async fn api_key_auth(
     State(expected_key): State<Option<Arc<str>>>,
     req: Request,
     next: Next,
-) -> Result<Response, AppError> {
+) -> Result<Response, HttpError> {
     if matches!(*req.method(), Method::POST | Method::PUT | Method::DELETE) {
         if let Some(expected) = expected_key.as_deref() {
             if !expected.is_empty() {
@@ -75,7 +76,8 @@ pub async fn api_key_auth(
                 if !is_valid {
                     return Err(AppError::Unauthorized(
                         "Invalid or missing API key".to_string(),
-                    ));
+                    )
+                    .into());
                 }
             }
         }

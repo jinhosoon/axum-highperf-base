@@ -9,10 +9,8 @@ use jiff::Timestamp;
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::domain::{
-    error::AppError,
-    model::{CreateItem, Item, ScoredItem, SearchQuery, UpdateItem},
-};
+use crate::domain::model::{CreateItem, Item, ItemPage, PageQuery, ScoredItem, SearchQuery, UpdateItem};
+use crate::http::error::HttpError;
 use crate::store::ItemRepo;
 
 /// 검색 쿼리 파라미터 DTO (`GET /api/items/search?q=...&limit=...`)
@@ -22,9 +20,16 @@ pub struct SearchParams {
     pub limit: Option<usize>,
 }
 
+/// Keyset(Cursor) 페이징 파라미터 DTO (`GET /api/items?limit=20&cursor=...`)
+#[derive(Debug, Deserialize)]
+pub struct ListParams {
+    pub limit: Option<usize>,
+    pub cursor: Option<String>,
+}
+
 // ─── Health Check ────────────────────────────────────────────
 
-/// 헬스체크 엔드포인트 (Liveness / Readiness Probe)
+/// Liveness 프로브 엔드포인트 (프로세스/HTTP 생존 확인; DB 장애로 인한 불필요한 재시작 루프 방지)
 pub async fn health_check() -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "status": "healthy",
@@ -32,19 +37,49 @@ pub async fn health_check() -> Json<serde_json::Value> {
     }))
 }
 
+/// Readiness 프로브 엔드포인트 (저장소 연결 및 `items` 스키마 준비 상태 검증)
+pub async fn readiness_check(State(repo): State<ItemRepo>) -> (StatusCode, Json<serde_json::Value>) {
+    let timestamp = Timestamp::now().to_string();
+    match repo.health_check().await {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "ready",
+                "backend": repo.backend_name(),
+                "timestamp": timestamp,
+            })),
+        ),
+        Err(err) => {
+            tracing::warn!(error = %err, backend = repo.backend_name(), "readiness probe failed");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "status": "not_ready",
+                    "backend": repo.backend_name(),
+                    "timestamp": timestamp,
+                })),
+            )
+        }
+    }
+}
+
 // ─── CRUD & Search Handlers (`enum ItemRepo` 닫힌 다형성) ────
 
-/// 전체 아이템 조회
-pub async fn list_items(State(repo): State<ItemRepo>) -> Result<Json<Vec<Arc<Item>>>, AppError> {
-    let items = repo.find_all().await?;
-    Ok(Json(items))
+/// Keyset(Cursor) 페이징 아이템 조회 (`(created_at DESC, id DESC)`)
+pub async fn list_items(
+    State(repo): State<ItemRepo>,
+    Query(params): Query<ListParams>,
+) -> Result<Json<ItemPage>, HttpError> {
+    let query = PageQuery::try_new(params.limit, params.cursor.as_deref())?;
+    let page = repo.find_page(query).await?;
+    Ok(Json(page))
 }
 
 /// 역색인 + Okapi BM25 랭킹 검색
 pub async fn search_items(
     State(repo): State<ItemRepo>,
     Query(params): Query<SearchParams>,
-) -> Result<Json<Vec<ScoredItem>>, AppError> {
+) -> Result<Json<Vec<ScoredItem>>, HttpError> {
     let query = SearchQuery::try_new(&params.q, params.limit)?;
     let results = repo.search(query).await?;
     Ok(Json(results))
@@ -54,18 +89,18 @@ pub async fn search_items(
 pub async fn get_item(
     State(repo): State<ItemRepo>,
     Path(id): Path<Uuid>,
-) -> Result<Json<Arc<Item>>, AppError> {
+) -> Result<Json<Arc<Item>>, HttpError> {
     repo.find_by_id(id)
         .await?
         .map(Json)
-        .ok_or_else(|| AppError::NotFound(format!("Item with id '{}' not found", id)))
+        .ok_or_else(|| crate::domain::error::AppError::NotFound(format!("Item with id '{}' not found", id)).into())
 }
 
 /// 아이템 생성
 pub async fn create_item(
     State(repo): State<ItemRepo>,
     Json(input): Json<CreateItem>,
-) -> Result<(StatusCode, Json<Arc<Item>>), AppError> {
+) -> Result<(StatusCode, Json<Arc<Item>>), HttpError> {
     let item = repo.create(input).await?;
     tracing::info!(id = %item.id, "Item created");
     Ok((StatusCode::CREATED, Json(item)))
@@ -76,7 +111,7 @@ pub async fn update_item(
     State(repo): State<ItemRepo>,
     Path(id): Path<Uuid>,
     Json(input): Json<UpdateItem>,
-) -> Result<Json<Arc<Item>>, AppError> {
+) -> Result<Json<Arc<Item>>, HttpError> {
     let item = repo.update(id, input).await?;
     tracing::info!(id = %id, "Item updated");
     Ok(Json(item))
@@ -86,7 +121,7 @@ pub async fn update_item(
 pub async fn delete_item(
     State(repo): State<ItemRepo>,
     Path(id): Path<Uuid>,
-) -> Result<StatusCode, AppError> {
+) -> Result<StatusCode, HttpError> {
     repo.delete(id).await?;
     tracing::info!(id = %id, "Item deleted");
     Ok(StatusCode::NO_CONTENT)

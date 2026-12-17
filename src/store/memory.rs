@@ -1,14 +1,22 @@
-use std::collections::{HashMap, HashSet};
+use std::cmp::Ordering as CmpOrdering;
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::ops::Bound;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use jiff::Timestamp;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
-use crate::domain::{
+use domain::{
     error::AppError,
-    model::{CreateItem, Item, ScoredItem, SearchQuery, UpdateItem, MAX_ITEMS},
+    model::{
+        CreateItem, Item, ItemPage, PageCursor, PageQuery, ScoredItem, SearchQuery, UpdateItem,
+    },
     port::ItemRepository,
 };
+
+/// 인메모리 저장소 기본 최대 저장 항목 수 (`MAX_IN_MEMORY_ITEMS` 미설정 시)
+pub const DEFAULT_MAX_IN_MEMORY_ITEMS: usize = 50_000;
 
 /// 동시성 락 경합 완화를 위한 샤드 개수 (2의 거듭제곱)
 pub const NUM_SHARDS: usize = 64;
@@ -16,30 +24,77 @@ pub const NUM_SHARDS: usize = 64;
 /// Okapi BM25 하이퍼파라미터 및 필드 가중치
 const BM25_K1: f64 = 1.2;
 const BM25_B: f64 = 0.75;
-const TITLE_WEIGHT: f64 = 2.0;
-const CONTENT_WEIGHT: f64 = 1.0;
+const TITLE_WEIGHT: usize = 2;
+const CONTENT_WEIGHT: usize = 1;
 
-#[derive(Debug, Default, Clone, Copy)]
-struct DocTermStats {
-    title_tf: u32,
-    content_tf: u32,
+#[inline]
+fn bm25_term_score(eff_tf: f64, doc_eff_len: f64, idf: f64, safe_avgdl: f64) -> f64 {
+    let numerator = eff_tf * (BM25_K1 + 1.0);
+    let denominator = eff_tf + BM25_K1 * (1.0 - BM25_B + BM25_B * (doc_eff_len / safe_avgdl));
+    idf * (numerator / denominator)
 }
 
-#[derive(Debug, Default, Clone, Copy)]
-struct DocLength {
-    title_len: u32,
-    content_len: u32,
+#[derive(Debug, Clone, Copy)]
+struct WorstHeapItem {
+    score: f64,
+    doc_id: Uuid,
 }
 
-/// 인메모리 역색인(Inverted Index) + Okapi BM25 랭킹 인덱스
+impl PartialEq for WorstHeapItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.score.to_bits() == other.score.to_bits() && self.doc_id == other.doc_id
+    }
+}
+
+impl Eq for WorstHeapItem {}
+
+impl PartialOrd for WorstHeapItem {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for WorstHeapItem {
+    /// Min-heap comparator: lowest `score` (and largest `doc_id` on ties) rises to `peek()`.
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        other
+            .score
+            .total_cmp(&self.score)
+            .then_with(|| self.doc_id.cmp(&other.doc_id))
+    }
+}
+
+#[inline]
+fn push_top_k(heap: &mut BinaryHeap<WorstHeapItem>, limit: usize, score: f64, doc_id: Uuid) {
+    if heap.len() < limit {
+        heap.push(WorstHeapItem { score, doc_id });
+    } else if let Some(mut worst) = heap.peek_mut() {
+        let better = score
+            .total_cmp(&worst.score)
+            .then_with(|| worst.doc_id.cmp(&doc_id))
+            == CmpOrdering::Greater;
+        if better {
+            *worst = WorstHeapItem { score, doc_id };
+        }
+    }
+}
+
+/// 인메모리 역색인(Inverted Index) + Okapi BM25 랭킹 + Keyset ordered index
 #[derive(Debug, Default)]
 struct InvertedIndex {
-    /// term -> (doc_id -> term frequency in title/content)
-    postings: HashMap<String, HashMap<Uuid, DocTermStats>>,
-    /// doc_id -> field token counts
-    doc_lengths: HashMap<Uuid, DocLength>,
-    total_title_len: u64,
-    total_content_len: u64,
+    /// term -> dense contiguous postings `(doc_idx, weighted_tf)`
+    postings: HashMap<String, Vec<(u32, f32)>>,
+    /// dense internal doc_idx -> external UUID (None if freed)
+    doc_ids: Vec<Option<Uuid>>,
+    /// dense internal doc_idx -> precomputed weighted token length
+    doc_eff_len: Vec<f32>,
+    /// external UUID -> dense internal doc_idx
+    uuid_to_idx: HashMap<Uuid, u32>,
+    free_slots: Vec<u32>,
+    active_docs: usize,
+    total_eff_len: u64,
+    /// Ordered set for O(log N + limit) Keyset pagination `(created_at DESC, id DESC)`
+    ordered_ids: BTreeSet<(Timestamp, Uuid)>,
 }
 
 impl InvertedIndex {
@@ -47,42 +102,58 @@ impl InvertedIndex {
         let title_tokens = tokenize(item.title.as_str());
         let content_tokens = tokenize(item.content.as_str());
 
-        let title_len = title_tokens.len() as u32;
-        let content_len = content_tokens.len() as u32;
+        let eff_len_usize =
+            title_tokens.len() * TITLE_WEIGHT + content_tokens.len() * CONTENT_WEIGHT;
+        let eff_len_f32 = eff_len_usize as f32;
 
-        self.doc_lengths.insert(
-            item.id,
-            DocLength {
-                title_len,
-                content_len,
-            },
-        );
-        self.total_title_len += title_len as u64;
-        self.total_content_len += content_len as u64;
+        let doc_idx = if let Some(reused) = self.free_slots.pop() {
+            let slot = reused as usize;
+            self.doc_ids[slot] = Some(item.id);
+            self.doc_eff_len[slot] = eff_len_f32;
+            reused
+        } else {
+            let next = self.doc_ids.len() as u32;
+            self.doc_ids.push(Some(item.id));
+            self.doc_eff_len.push(eff_len_f32);
+            next
+        };
 
-        let mut term_counts: HashMap<String, DocTermStats> = HashMap::new();
+        self.uuid_to_idx.insert(item.id, doc_idx);
+        self.active_docs += 1;
+        self.total_eff_len += eff_len_usize as u64;
+        self.ordered_ids.insert((item.created_at, item.id));
+
+        let mut term_counts: HashMap<String, u32> = HashMap::new();
         for token in title_tokens {
-            term_counts.entry(token).or_default().title_tf += 1;
+            *term_counts.entry(token).or_insert(0) += TITLE_WEIGHT as u32;
         }
         for token in content_tokens {
-            term_counts.entry(token).or_default().content_tf += 1;
+            *term_counts.entry(token).or_insert(0) += CONTENT_WEIGHT as u32;
         }
 
-        for (term, stats) in term_counts {
+        for (term, eff_tf) in term_counts {
             self.postings
                 .entry(term)
                 .or_default()
-                .insert(item.id, stats);
+                .push((doc_idx, eff_tf as f32));
         }
     }
 
     fn remove_item(&mut self, item: &Item) {
-        if let Some(len) = self.doc_lengths.remove(&item.id) {
-            self.total_title_len = self.total_title_len.saturating_sub(len.title_len as u64);
-            self.total_content_len = self
-                .total_content_len
-                .saturating_sub(len.content_len as u64);
+        let Some(doc_idx) = self.uuid_to_idx.remove(&item.id) else {
+            return;
+        };
+
+        self.ordered_ids.remove(&(item.created_at, item.id));
+        if let Some(slot) = self.doc_ids.get_mut(doc_idx as usize) {
+            *slot = None;
         }
+        if let Some(len_slot) = self.doc_eff_len.get_mut(doc_idx as usize) {
+            self.total_eff_len = self.total_eff_len.saturating_sub(*len_slot as u64);
+            *len_slot = 0.0;
+        }
+        self.active_docs = self.active_docs.saturating_sub(1);
+        self.free_slots.push(doc_idx);
 
         let mut unique_terms: HashSet<String> = HashSet::new();
         for token in tokenize(item.title.as_str()) {
@@ -94,7 +165,9 @@ impl InvertedIndex {
 
         for term in unique_terms {
             if let Some(posting) = self.postings.get_mut(&term) {
-                posting.remove(&item.id);
+                if let Some(pos) = posting.iter().position(|&(idx, _)| idx == doc_idx) {
+                    posting.swap_remove(pos);
+                }
                 if posting.is_empty() {
                     self.postings.remove(&term);
                 }
@@ -102,10 +175,29 @@ impl InvertedIndex {
         }
     }
 
-    /// Okapi BM25 알고리즘으로 후보 문서만 스코어링하여 상위 `limit`개 `(Uuid, score)` 반환
+    fn page_ids(&self, cursor: Option<&PageCursor>, take_n: usize) -> Vec<Uuid> {
+        match cursor {
+            Some(c) => self
+                .ordered_ids
+                .range((Bound::Unbounded, Bound::Excluded((c.created_at, c.id))))
+                .rev()
+                .take(take_n)
+                .map(|&(_, id)| id)
+                .collect(),
+            None => self
+                .ordered_ids
+                .iter()
+                .rev()
+                .take(take_n)
+                .map(|&(_, id)| id)
+                .collect(),
+        }
+    }
+
+    /// Okapi BM25 + Bounded Min-Heap Top-K (`O(N log K)`) 랭킹 검색
     fn search(&self, query: &SearchQuery) -> Vec<(Uuid, f64)> {
-        let total_docs = self.doc_lengths.len() as f64;
-        if total_docs == 0.0 {
+        let total_docs = self.active_docs as f64;
+        if total_docs == 0.0 || query.limit() == 0 {
             return Vec::new();
         }
 
@@ -114,41 +206,57 @@ impl InvertedIndex {
             return Vec::new();
         }
 
-        let avgdl = ((self.total_title_len as f64 * TITLE_WEIGHT)
-            + (self.total_content_len as f64 * CONTENT_WEIGHT))
-            / total_docs;
+        let avgdl = (self.total_eff_len as f64) / total_docs;
         let safe_avgdl = if avgdl > 0.0 { avgdl } else { 1.0 };
 
-        let mut scores: HashMap<Uuid, f64> = HashMap::new();
-
+        let mut matched: Vec<(&[(u32, f32)], f64)> = Vec::with_capacity(query_terms.len());
         for term in &query_terms {
-            let Some(posting) = self.postings.get(term) else {
-                continue;
-            };
-            let df = posting.len() as f64;
-            // Lucene/Okapi smoothed IDF (항상 양수 보장)
-            let idf = ((total_docs - df + 0.5) / (df + 0.5) + 1.0).ln();
-
-            for (&doc_id, stats) in posting {
-                let Some(doc_len) = self.doc_lengths.get(&doc_id) else {
-                    continue;
-                };
-                let tf = (stats.title_tf as f64 * TITLE_WEIGHT)
-                    + (stats.content_tf as f64 * CONTENT_WEIGHT);
-                let dl = (doc_len.title_len as f64 * TITLE_WEIGHT)
-                    + (doc_len.content_len as f64 * CONTENT_WEIGHT);
-
-                let numerator = tf * (BM25_K1 + 1.0);
-                let denominator = tf + BM25_K1 * (1.0 - BM25_B + BM25_B * (dl / safe_avgdl));
-                let term_score = idf * (numerator / denominator);
-
-                *scores.entry(doc_id).or_insert(0.0) += term_score;
+            if let Some(posting) = self.postings.get(term) {
+                let df = posting.len() as f64;
+                // Lucene/Okapi smoothed IDF (항상 양수 보장)
+                let idf = ((total_docs - df + 0.5) / (df + 0.5) + 1.0).ln();
+                matched.push((posting.as_slice(), idf));
             }
         }
 
-        let mut ranked: Vec<(Uuid, f64)> = scores.into_iter().collect();
+        if matched.is_empty() {
+            return Vec::new();
+        }
+
+        let limit = query.limit();
+        let mut heap: BinaryHeap<WorstHeapItem> = BinaryHeap::with_capacity(limit);
+
+        if matched.len() == 1 {
+            // Single-term zero-HashMap streaming fast path
+            let (posting, idf) = matched[0];
+            for &(doc_idx, eff_tf) in posting {
+                let Some(doc_id) = self.doc_ids.get(doc_idx as usize).and_then(|id| *id) else {
+                    continue;
+                };
+                let dl = f64::from(self.doc_eff_len[doc_idx as usize]);
+                let score = bm25_term_score(f64::from(eff_tf), dl, idf, safe_avgdl);
+                push_top_k(&mut heap, limit, score, doc_id);
+            }
+        } else {
+            let cap = matched.iter().map(|(p, _)| p.len()).max().unwrap_or(0);
+            let mut scores: HashMap<u32, f64> = HashMap::with_capacity(cap);
+            for (posting, idf) in matched {
+                for &(doc_idx, eff_tf) in posting {
+                    let dl = f64::from(self.doc_eff_len[doc_idx as usize]);
+                    let term_score = bm25_term_score(f64::from(eff_tf), dl, idf, safe_avgdl);
+                    *scores.entry(doc_idx).or_insert(0.0) += term_score;
+                }
+            }
+            for (doc_idx, score) in scores {
+                if let Some(doc_id) = self.doc_ids.get(doc_idx as usize).and_then(|id| *id) {
+                    push_top_k(&mut heap, limit, score, doc_id);
+                }
+            }
+        }
+
+        let mut ranked: Vec<(Uuid, f64)> =
+            heap.into_iter().map(|e| (e.doc_id, e.score)).collect();
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        ranked.truncate(query.limit());
         ranked
     }
 }
@@ -180,6 +288,7 @@ pub struct InMemoryItemRepository {
     shards: Arc<[ShardMap; NUM_SHARDS]>,
     index: Arc<RwLock<InvertedIndex>>,
     count: Arc<AtomicUsize>,
+    max_items: usize,
 }
 
 impl Default for InMemoryItemRepository {
@@ -190,11 +299,16 @@ impl Default for InMemoryItemRepository {
 
 impl InMemoryItemRepository {
     pub fn new() -> Self {
+        Self::with_max_items(DEFAULT_MAX_IN_MEMORY_ITEMS)
+    }
+
+    pub fn with_max_items(max_items: usize) -> Self {
         let shards = std::array::from_fn(|_| RwLock::new(HashMap::new()));
         Self {
             shards: Arc::new(shards),
             index: Arc::new(RwLock::new(InvertedIndex::default())),
             count: Arc::new(AtomicUsize::new(0)),
+            max_items: max_items.max(1),
         }
     }
 
@@ -220,11 +334,11 @@ impl InMemoryItemRepository {
         (idx, shard)
     }
 
-    /// Lock-free CAS로 최대 저장 용량(`MAX_ITEMS`)을 원자적으로 검증·예약
+    /// Lock-free CAS로 최대 저장 용량(`self.max_items`)을 원자적으로 검증·예약
     fn try_reserve_capacity(&self) -> Result<(), AppError> {
         let mut current = self.count.load(Ordering::Acquire);
         loop {
-            if current >= MAX_ITEMS {
+            if current >= self.max_items {
                 return Err(AppError::TooManyRequests(
                     "Maximum storage capacity reached".to_string(),
                 ));
@@ -243,13 +357,37 @@ impl InMemoryItemRepository {
 }
 
 impl ItemRepository for InMemoryItemRepository {
-    async fn find_all(&self) -> Result<Vec<Arc<Item>>, AppError> {
-        let mut items = Vec::with_capacity(self.len());
-        for shard in self.shards.iter() {
-            let guard = shard.read().await;
-            items.extend(guard.values().map(Arc::clone));
+    async fn find_page(&self, query: PageQuery) -> Result<ItemPage, AppError> {
+        let idx = self.index.read().await;
+        let candidate_ids = idx.page_ids(query.cursor(), query.limit() + 1);
+
+        let has_more = candidate_ids.len() > query.limit();
+        let mut items = Vec::with_capacity(query.limit().min(candidate_ids.len()));
+        for id in candidate_ids.into_iter().take(query.limit()) {
+            let guard = self.shards[shard_index(id)].read().await;
+            if let Some(item) = guard.get(&id) {
+                items.push(Arc::clone(item));
+            }
         }
-        Ok(items)
+        drop(idx);
+
+        let next_cursor = if has_more {
+            items.last().map(|it| {
+                PageCursor {
+                    created_at: it.created_at,
+                    id: it.id,
+                }
+                .encode()
+            })
+        } else {
+            None
+        };
+
+        Ok(ItemPage {
+            items,
+            next_cursor,
+            has_more,
+        })
     }
 
     async fn find_by_id(&self, id: Uuid) -> Result<Option<Arc<Item>>, AppError> {
@@ -318,213 +456,5 @@ impl ItemRepository for InMemoryItemRepository {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn crud_lifecycle_works() {
-        let repo = InMemoryItemRepository::new();
-
-        let created = repo
-            .create(CreateItem {
-                title: "Item 1".to_string(),
-                content: "Content 1".to_string(),
-            })
-            .await
-            .unwrap();
-
-        let fetched = repo.find_by_id(created.id).await.unwrap().unwrap();
-        assert_eq!(fetched.title, "Item 1");
-
-        let updated = repo
-            .update(
-                created.id,
-                UpdateItem {
-                    title: Some("Updated".to_string()),
-                    content: None,
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(updated.title, "Updated");
-
-        repo.delete(created.id).await.unwrap();
-        assert!(repo.find_by_id(created.id).await.unwrap().is_none());
-        assert_eq!(repo.len(), 0);
-    }
-
-    #[tokio::test]
-    async fn inverted_index_bm25_ranks_title_and_korean_tokens() {
-        let repo = InMemoryItemRepository::new();
-
-        let doc_title_match = repo
-            .create(CreateItem {
-                title: "Rust 역색인 BM25 검색 엔진".to_string(),
-                content: "고성능 비동기 백엔드 아키텍처 설계".to_string(),
-            })
-            .await
-            .unwrap();
-
-        let doc_body_match = repo
-            .create(CreateItem {
-                title: "일반 백엔드 노트".to_string(),
-                content: "Rust 언어로 간단한 서버를 만들고 bm25 개념을 참고함".to_string(),
-            })
-            .await
-            .unwrap();
-
-        let _doc_unrelated = repo
-            .create(CreateItem {
-                title: "Kubernetes Argo CD".to_string(),
-                content: "GitOps 무중단 배포 파이프라인".to_string(),
-            })
-            .await
-            .unwrap();
-
-        let q = SearchQuery::try_new("rust bm25", Some(5)).unwrap();
-        let results = repo.search(q).await.unwrap();
-
-        assert_eq!(results.len(), 2);
-        // 제목 가중치 부스팅 덕분에 doc_title_match가 1순위여야 함
-        assert_eq!(results[0].item.id, doc_title_match.id);
-        assert_eq!(results[1].item.id, doc_body_match.id);
-        assert!(results[0].score > results[1].score);
-
-        // 한글 토큰 검색 및 삭제 후 인덱스 동기화 검증
-        let kr_results = repo
-            .search(SearchQuery::try_new("역색인", Some(5)).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(kr_results.len(), 1);
-        assert_eq!(kr_results[0].item.id, doc_title_match.id);
-
-        repo.delete(doc_title_match.id).await.unwrap();
-        let after_delete = repo
-            .search(SearchQuery::try_new("역색인", Some(5)).unwrap())
-            .await
-            .unwrap();
-        assert!(after_delete.is_empty());
-    }
-
-    #[tokio::test]
-    async fn cancelled_create_does_not_leak_count_or_desync_index() {
-        let repo = InMemoryItemRepository::new();
-        let idx_guard = repo.index.write().await;
-
-        {
-            let fut = repo.create(CreateItem {
-                title: "Cancelled item".to_string(),
-                content: "Should never leak count or index".to_string(),
-            });
-            tokio::pin!(fut);
-            tokio::select! {
-                biased;
-                res = &mut fut => panic!("create unexpectedly completed while index locked: {res:?}"),
-                _ = tokio::task::yield_now() => {}
-            }
-        }
-        drop(idx_guard);
-
-        assert_eq!(repo.len(), 0);
-        assert!(repo.find_all().await.unwrap().is_empty());
-        assert!(repo
-            .search(SearchQuery::try_new("cancelled", Some(5)).unwrap())
-            .await
-            .unwrap()
-            .is_empty());
-    }
-
-    #[tokio::test]
-    async fn cancelled_delete_preserves_item_and_index_consistency() {
-        let repo = InMemoryItemRepository::new();
-        let item1 = repo
-            .create(CreateItem {
-                title: "grpc grpc".to_string(),
-                content: "x".to_string(),
-            })
-            .await
-            .unwrap();
-        let item2 = repo
-            .create(CreateItem {
-                title: "grpc".to_string(),
-                content: "x".to_string(),
-            })
-            .await
-            .unwrap();
-
-        let shard_guard = repo.shards[shard_index(item1.id)].write().await;
-        {
-            let fut = repo.delete(item1.id);
-            tokio::pin!(fut);
-            tokio::select! {
-                biased;
-                res = &mut fut => panic!("delete unexpectedly completed while shard locked: {res:?}"),
-                _ = tokio::task::yield_now() => {}
-            }
-        }
-        drop(shard_guard);
-
-        assert_eq!(repo.len(), 2);
-        assert!(repo.find_by_id(item1.id).await.unwrap().is_some());
-        let top1 = repo
-            .search(SearchQuery::try_new("grpc", Some(1)).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(top1.len(), 1);
-        assert_eq!(top1[0].item.id, item1.id);
-
-        repo.delete(item1.id).await.unwrap();
-        assert_eq!(repo.len(), 1);
-        let after_real_delete = repo
-            .search(SearchQuery::try_new("grpc", Some(1)).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(after_real_delete.len(), 1);
-        assert_eq!(after_real_delete[0].item.id, item2.id);
-    }
-
-    #[tokio::test]
-    async fn cancelled_update_preserves_original_item_and_index() {
-        let repo = InMemoryItemRepository::new();
-        let created = repo
-            .create(CreateItem {
-                title: "original title".to_string(),
-                content: "immutable body".to_string(),
-            })
-            .await
-            .unwrap();
-
-        let shard_guard = repo.shards[shard_index(created.id)].write().await;
-        {
-            let fut = repo.update(
-                created.id,
-                UpdateItem {
-                    title: Some("updated title".to_string()),
-                    content: None,
-                },
-            );
-            tokio::pin!(fut);
-            tokio::select! {
-                biased;
-                res = &mut fut => panic!("update unexpectedly completed while shard locked: {res:?}"),
-                _ = tokio::task::yield_now() => {}
-            }
-        }
-        drop(shard_guard);
-
-        let stored = repo.find_by_id(created.id).await.unwrap().unwrap();
-        assert_eq!(stored.title, "original title");
-        assert_eq!(
-            repo.search(SearchQuery::try_new("original", Some(5)).unwrap())
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-        assert!(repo
-            .search(SearchQuery::try_new("updated", Some(5)).unwrap())
-            .await
-            .unwrap()
-            .is_empty());
-    }
-}
+#[path = "../../tests/internal/memory_cancel_safety.rs"]
+mod tests;

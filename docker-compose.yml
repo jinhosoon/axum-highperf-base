@@ -1,0 +1,67 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app_dev_password
+      POSTGRES_DB: items
+    ports:
+      - "127.0.0.1:5432:5432"
+    command:
+      [
+        "postgres",
+        "-c",
+        "shared_buffers=256MB",
+        "-c",
+        "work_mem=16MB",
+        "-c",
+        "effective_cache_size=768MB",
+        "-c",
+        "default_toast_compression=lz4",
+        "-c",
+        "statement_timeout=5000",
+      ]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d items"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+  pgbouncer:
+    image: edoburu/pgbouncer:v1.24.1-p1
+    profiles: ["pgbouncer"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_USER: app
+      DB_PASSWORD: app_dev_password
+      DB_NAME: items
+      LISTEN_PORT: "6432"
+      POOL_MODE: transaction
+      DEFAULT_POOL_SIZE: "12"
+      MIN_POOL_SIZE: "2"
+      RESERVE_POOL_SIZE: "2"
+      RESERVE_POOL_TIMEOUT: "3"
+      MAX_DB_CONNECTIONS: "12"
+      MAX_CLIENT_CONN: "200"
+      MAX_PREPARED_STATEMENTS: "${PGBOUNCER_MAX_PREPARED_STATEMENTS:-200}"
+      IGNORE_STARTUP_PARAMETERS: "extra_float_digits,options"
+      AUTH_TYPE: "scram-sha-256"
+      ADMIN_USERS: "app"
+      STATS_USERS: "app"
+      QUERY_TIMEOUT: "6"
+    ports:
+      - "127.0.0.1:6432:6432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 6432 -U app -d items"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+volumes:
+  postgres_data:

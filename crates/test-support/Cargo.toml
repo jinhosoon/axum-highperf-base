@@ -1,0 +1,14 @@
+[package]
+name = "test-support"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+default = ["postgres"]
+postgres = ["dep:sqlx", "dep:tokio", "dep:uuid"]
+
+[dependencies]
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "postgres", "uuid"], optional = true }
+tokio = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
