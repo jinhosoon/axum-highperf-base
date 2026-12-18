@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/domain", "crates/store-postgres", "crates/grpc-service", "crates/test-support"]
+members = [".", "crates/domain", "crates/grpc-service", "crates/test-support"]
 resolver = "2"
 
 [workspace.dependencies]
@@ -16,13 +16,8 @@ name = "rust-api"
 version = "0.1.0"
 edition = "2021"
 
-[features]
-default = ["postgres"]
-postgres = ["dep:store-postgres"]
-
 [dependencies]
 domain = { path = "crates/domain" }
-store-postgres = { path = "crates/store-postgres", optional = true }
 axum = "0.8"
 tokio = { workspace = true }
 serde = { workspace = true }
@@ -36,7 +31,7 @@ jiff = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-test-support = { path = "crates/test-support", default-features = false }
+test-support = { path = "crates/test-support" }
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }
 
