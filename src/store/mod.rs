@@ -33,6 +33,11 @@ impl ItemRepo {
 
     /// 런타임 설정에 따라 검색 엔진 저장소 어댑터를 초기화
     pub async fn from_config(config: &AppConfig) -> Result<Self, AppError> {
+        if std::env::var_os("DATABASE_URL").is_some_and(|v| !v.is_empty()) {
+            tracing::warn!(
+                "DATABASE_URL is set but ignored: external PostgreSQL support was moved to rdb-benchmark-lab; items are stored in memory only and lost on restart"
+            );
+        }
         Ok(Self::in_memory_with_max_items(config.max_in_memory_items))
     }
 
