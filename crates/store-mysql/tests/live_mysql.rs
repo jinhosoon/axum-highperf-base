@@ -275,3 +275,55 @@ async fn live_mysql_health_check_requires_migrated_schema() {
     })
     .await;
 }
+
+#[tokio::test]
+#[ignore = "requires live MySQL 8.4 instance configured via MYSQL_URL"]
+async fn live_mysql_fulltext_matches_innodb_underscore_and_apostrophe_rules() {
+    with_isolated_mysql(|ctx| async move {
+        let repo = &ctx.repo;
+
+        let underscore_item = repo
+            .create(CreateItem {
+                title: "quantum_field".to_string(),
+                content: String::new(),
+            })
+            .await
+            .expect("create underscore item");
+
+        let apostrophe_item = repo
+            .create(CreateItem {
+                title: "O'Reilly".to_string(),
+                content: String::new(),
+            })
+            .await
+            .expect("create apostrophe item");
+
+        let underscore_hits = repo
+            .search(SearchQuery::try_new("quantum_field", Some(10)).unwrap())
+            .await
+            .expect("search quantum_field");
+        assert_eq!(underscore_hits.len(), 1);
+        assert_eq!(underscore_hits[0].item.id, underscore_item.id);
+
+        let apostrophe_hits = repo
+            .search(SearchQuery::try_new("O'Reilly", Some(10)).unwrap())
+            .await
+            .expect("search O'Reilly");
+        assert_eq!(apostrophe_hits.len(), 1);
+        assert_eq!(apostrophe_hits[0].item.id, apostrophe_item.id);
+
+        let quoted_apostrophe_hits = repo
+            .search(SearchQuery::try_new("'O'Reilly'", Some(10)).unwrap())
+            .await
+            .expect("search 'O'Reilly'");
+        assert_eq!(quoted_apostrophe_hits.len(), 1);
+        assert_eq!(quoted_apostrophe_hits[0].item.id, apostrophe_item.id);
+
+        let combined_hits = repo
+            .search(SearchQuery::try_new("O'Reilly quantum_field", Some(10)).unwrap())
+            .await
+            .expect("search both tokens across separate items");
+        assert!(combined_hits.is_empty());
+    })
+    .await;
+}

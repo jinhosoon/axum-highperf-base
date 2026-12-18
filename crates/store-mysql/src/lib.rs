@@ -197,13 +197,16 @@ fn offset_datetime_to_jiff(dt: OffsetDateTime) -> Result<Timestamp, AppError> {
 
 /// 사용자 검색어를 InnoDB `FULLTEXT` Boolean Mode(`+token`) 질의로 안전하게 변환
 ///
-/// 구두점 및 Boolean 연산자(`+`, `-`, `*`, `@`, `>`, `<`, `(`, `)`)를 제거해 `1064` 문법 오류를 막고,
-/// InnoDB 기본 최소 토큰 길이(`3`) 미만 단어 및 불용어를 걸러내어 검색 가능한 토큰이 없으면 `None`을 반환합니다.
+/// MySQL 8.4 InnoDB 내장 FULLTEXT 파서(`INNODB_FT_INDEX_CACHE` 실측 기준)는
+/// 밑줄(`_`)은 단어 문자로 유지하지만(`quantum_field` → 1토큰), MyISAM과 달리
+/// 아포스트로피(`'`)는 토큰 구분자로 처리합니다(`O'Reilly` → `reilly`, `don't` → `don`, `foo'bar` → `foo`, `bar`).
+/// 따라서 영숫자와 `_`만 유지하고 `'` 및 Boolean 연산자(`+`, `-`, `*`, `@`, `>`, `<`, `(`, `)`, `~`, `"`)·구두점을
+/// 분리한 뒤, InnoDB 기본 최소 토큰 길이(`3`) 미만 단어와 불용어를 걸러내어 `None` 또는 `+token` 문자열을 반환합니다.
 pub fn build_boolean_fts_query(raw: &str) -> Option<String> {
     let mut seen = HashSet::new();
     let mut terms = Vec::new();
 
-    for token in raw.split(|c: char| !c.is_alphanumeric()) {
+    for token in raw.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
         if token.chars().count() < 3 {
             continue;
         }
@@ -440,6 +443,10 @@ impl ItemRepository for MysqlItemRepository {
     }
 
     async fn search(&self, query: SearchQuery) -> Result<Vec<ScoredItem>, AppError> {
+        let Some(boolean_query) = build_boolean_fts_query(query.query()) else {
+            return Ok(Vec::new());
+        };
+
         let permit = match tokio::time::timeout(
             self.search_acquire_timeout,
             Arc::clone(&self.search_semaphore).acquire_owned(),
@@ -461,10 +468,6 @@ impl ItemRepository for MysqlItemRepository {
                     "Search concurrency limit reached; please retry".to_string(),
                 ));
             }
-        };
-
-        let Some(boolean_query) = build_boolean_fts_query(query.query()) else {
-            return Ok(Vec::new());
         };
 
         let limit = i64::try_from(query.limit())

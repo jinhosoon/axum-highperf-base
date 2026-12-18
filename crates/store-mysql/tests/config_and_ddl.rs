@@ -61,6 +61,39 @@ fn boolean_fts_query_sanitizes_operators_and_strips_stopwords() {
 }
 
 #[test]
+fn boolean_fts_query_matches_innodb_underscore_and_apostrophe_rules() {
+    assert_eq!(
+        build_boolean_fts_query("quantum_field"),
+        Some("+quantum_field".to_string())
+    );
+    assert_eq!(
+        build_boolean_fts_query("O'Reilly"),
+        Some("+reilly".to_string())
+    );
+    assert_eq!(
+        build_boolean_fts_query("O'Reilly's"),
+        Some("+reilly".to_string())
+    );
+    assert_eq!(
+        build_boolean_fts_query("don't"),
+        Some("+don".to_string())
+    );
+    assert_eq!(
+        build_boolean_fts_query("foo'bar"),
+        Some("+foo +bar".to_string())
+    );
+    assert_eq!(
+        build_boolean_fts_query("'quantum' foo''bar a'''b"),
+        Some("+quantum +foo +bar".to_string())
+    );
+    assert_eq!(
+        build_boolean_fts_query("O'Reilly quantum_field"),
+        Some("+reilly +quantum_field".to_string())
+    );
+    assert_eq!(build_boolean_fts_query("''' ---"), None);
+}
+
+#[test]
 fn migration_sql_contains_expected_innodb_fulltext_and_keyset_ddl() {
     let ddl = include_str!("../migrations/0001_create_items.sql");
     assert!(ddl.contains("BIGINT UNSIGNED NOT NULL AUTO_INCREMENT"));
