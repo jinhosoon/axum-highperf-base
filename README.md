@@ -1,6 +1,6 @@
 # axum-highperf-base (Rust REST · gRPC & In-Memory BM25 Search Engine)
 
-> Axum 0.8 기반 고성능 비동기 백엔드 + `Arc<Item>` 64-Shard `RwLock` + 인메모리 역색인(Okapi BM25) + CAS RIF 백프레셔 + `tonic` gRPC 스트리밍 + Nix Flake + Argo CD GitOps 파이프라인
+> 대규모 과학 문헌·LM 근거 탐색을 위한 초경량 Rust 검색 엔진 코어 & 서빙 백엔드 — 외부 검색 크레이트·DB 의존성 없는 역색인(Okapi BM25 Top-K) + `Arc<Item>` 64-Shard `RwLock` + CAS RIF 백프레셔 + `tonic` gRPC 스트리밍 + Nix Flake + Argo CD GitOps
 
 ![Rust](https://img.shields.io/badge/Rust-000000?style=for-the-badge&logo=rust&logoColor=white)
 ![Axum](https://img.shields.io/badge/Axum-0.8-orange?style=for-the-badge)
@@ -23,16 +23,18 @@ CI/CD: Developer → GitHub → GitHub Actions (RustSec + cargo test --workspace
 | 크레이트 / 바이너리 | 역할 | 프로토콜 / 포트 |
 |---|---|---|
 | `domain` (`crates/domain/`) | 외부 웹/DB 의존성 없는 순수 도메인 (`Item`, Newtype, `PageCursor`/`ItemPage`, `AppError`, `ItemRepository` Port) | Library Crate |
-| `store-postgres` (`crates/store-postgres/`) | PostgreSQL 16 Outbound Adapter (`sqlx` 0.8 + `jiff-sqlx`, `GENERATED ALWAYS AS tsvector` + **GIN**, `(created_at DESC, id DESC)` Keyset 인덱스) | Library Crate (`postgres` feature) |
-| `rust-api` (`src/`) | 코어 어댑터, `Arc<Item>` 64-Shard `RwLock` + Top-K `BinaryHeap` BM25 + `BTreeSet` Keyset 페이징, `DATABASE_URL` 기반 Postgres 전환, CAS RIF Backpressure | HTTP/1.1 (`PORT=8080`) |
-| `grpc-service` (`crates/grpc-service/`) | `ItemRepo` 재사용 `tonic` 0.14 gRPC 서버 (`Create/Get/Delete`, `SearchItemsStream`), REST와 PostgreSQL 공유 가능, `TCP_NODELAY` 적용 | HTTP/2 gRPC (`GRPC_PORT=50051`) |
+| `rust-api` (`src/`) | 코어 어댑터, `Arc<Item>` 64-Shard `RwLock` + Top-K `BinaryHeap` BM25 + `BTreeSet` Keyset 페이징, CAS RIF Backpressure | HTTP/1.1 (`PORT=8080`) |
+| `grpc-service` (`crates/grpc-service/`) | `ItemRepo` 재사용 `tonic` 0.14 gRPC 서버 (`Create/Get/Delete`, `SearchItemsStream`), `TCP_NODELAY` 적용 | HTTP/2 gRPC (`GRPC_PORT=50051`) |
+
+> **관련 아카이브**: PostgreSQL 16 (`PgBouncer`) vs MySQL 8.4 InnoDB 10만 건 벤치마크 및 `sqlx` 어댑터 실험은 별도 저장소 [jinhosoon/rdb-benchmark-lab](https://github.com/jinhosoon/rdb-benchmark-lab)로 분리했습니다. 이 저장소는 외부 DB 의존성 없는 **독립 실행형 Rust 검색 엔진 코어**에 집중합니다.
+>
+> **프로세스 상태 안내**: 외부 DB 분리 이후 현재 `rust-api`(`:8080`)와 `grpc-service`(`:50051`)는 각각 독립된 프로세스 인메모리 인덱스로 구동됩니다(재시작 시 휘발). 단일 프로세스 듀얼 포트(REST+gRPC 인덱스 공유) 및 독립 `crates/search-core` 추출은 아래 로드맵 Step 1에서 진행됩니다.
 
 ## 기술 스택
 
 | 영역 | 기술 |
 |---|---|
 | **백엔드 / 타입 설계** | Rust, Axum 0.8, Tokio, `thiserror`, Newtype (`ItemTitle`, `ItemContent`, `SearchQuery`), 닫힌 `enum ItemRepo` 정적 다형성 |
-| **영속 저장소 (DB)** | **PostgreSQL 16** (`sqlx` 0.8 + `jiff-sqlx`, runtime query, `STORAGE MAIN` + `LZ4`, `websearch_to_tsquery` + `ts_rank(..., 1)` **GIN FTS**, `(created_at DESC, id DESC)` Keyset 인덱스, Search Bulkhead & `statement_timeout`) |
 | **검색 / 동시성 엔진** | 외부 검색 크레이트 없는 **인메모리 역색인(Inverted Index) + Okapi BM25** ($k_1=1.2, b=0.75$, 제목 가중치 2x), **`Arc<Item>` 64-Shard `RwLock`** |
 | **과부하 보호** | Lock-free CAS `LoadTracker` (Future 취소 안전 RAII `RifGuard`), Fail-Fast `503` Load Shedding, `GET /internal/probe` |
 | **gRPC / 스트리밍** | `tonic` 0.14 + `prost` 0.14 (`proto/items.proto`), Unary CRUD & BM25 `SearchItemsStream`, accepted 소켓 `TCP_NODELAY` |
@@ -72,29 +74,11 @@ Arch Linux 환경에서 `release` 프로파일(`opt-level = 3`, `lto = true`, `c
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 
-# 1) REST API 백엔드 실행 (http://0.0.0.0:8080 — DATABASE_URL 미설정 시 InMemory 모드)
+# REST 검색 서버 실행 (http://0.0.0.0:8080)
 cargo run --release -p rust-api
 
-# 2) PostgreSQL 16 모드 실행 (REST + gRPC 공유 영속 저장소)
-docker compose up -d postgres
-DATABASE_URL="postgres://app:app_dev_password@127.0.0.1:5432/items" cargo run --release -p rust-api
-DATABASE_URL="postgres://app:app_dev_password@127.0.0.1:5432/items" cargo run --release -p grpc-service
-
-# 2-1) PgBouncer Transaction Pooling 모드 (다중 인스턴스 백엔드 연결 상한 제어)
-# ※ sqlx 0.8 + PgBouncer 1.21+ 조합에서는 MAX_PREPARED_STATEMENTS >= DB_STATEMENT_CACHE_CAPACITY 및 DB_RUN_MIGRATIONS=false 필수
-# ※ PgBouncer는 startup `options`를 무시(IGNORE_STARTUP_PARAMETERS=options)하므로 타임아웃은 PG 서버/Role 기본값(-c statement_timeout=5000) + PgBouncer QUERY_TIMEOUT=6으로 제어
-docker compose --profile pgbouncer up -d
-DATABASE_URL="postgres://app:app_dev_password@127.0.0.1:6432/items" DB_RUN_MIGRATIONS=false cargo run --release -p rust-api
-
-# 3) DB 어댑터 제외 빌드 (--no-default-features)
-cargo check -p rust-api --no-default-features
-
-# 4) PostgreSQL / PgBouncer 라이브 통합 테스트
-# ※ `DATABASE_URL` 테스트는 격리 임시 스키마(`test_<uuid>`)를 자동 생성·삭제하지만,
-#   `PGBOUNCER_URL` 테스트는 PgBouncer의 `IGNORE_STARTUP_PARAMETERS=options` 제약으로 스키마 격리 없이 대상 DB에 직접 쓰기·삭제하므로 전용 테스트 DB에서 실행하세요.
-DATABASE_URL="postgres://app:app_dev_password@127.0.0.1:5432/items" \
-  PGBOUNCER_URL="postgres://app:app_dev_password@127.0.0.1:6432/items" \
-  cargo test --workspace -- --ignored
+# gRPC 스트리밍 서버 실행 (0.0.0.0:50051)
+cargo run --release -p grpc-service
 ```
 
 ### Nix Flakes 재현 가능 빌드/개발 환경
@@ -123,8 +107,8 @@ docker run -p 8080:8080 rust-api
 
 | Method | Endpoint | 설명 | 인증 (`API_KEY` 설정 시) |
 |---|---|---|---|
-| `GET` | `/health` | **Liveness Probe** (프로세스/HTTP 생존 확인; DB 장애로 인한 재시작 루프 방지) | 불필요 |
-| `GET` | `/ready` | **Readiness Probe** (저장소 연결 및 `items` 스키마 준비 검증, 미준비 시 `503 Service Unavailable`) | 불필요 |
+| `GET` | `/health` | **Liveness Probe** (프로세스/HTTP 생존 확인) | 불필요 |
+| `GET` | `/ready` | **Readiness Probe** (인메모리 검색 엔진 준비 상태 응답 — 현재 항상 HTTP `200` `"ready"` 반환; 향후 스냅샷/인덱스 워밍업 게이트로 확장) | 불필요 |
 | `GET` | `/internal/probe` | 현재 인플라이트 부하 스냅샷 (`rif`, `max_rif`, `latency_ema_us`, `completed_total`, `shed_total`) | 불필요 |
 | `GET` | `/api/items?limit=<n>&cursor=<c>` | **Keyset(Cursor) 페이징 조회** (`(created_at DESC, id DESC)`, `limit`: 1~100, 기본 20 → `ItemPage`) | 불필요 |
 | `GET` | `/api/items/search?q=<keyword>&limit=<n>` | **역색인 + Okapi BM25 랭킹 검색** (`limit`: 1~100, 기본 10) | 불필요 |
@@ -146,18 +130,14 @@ docker run -p 8080:8080 rust-api
 
 | 서비스 | 환경변수 | 기본값 | 설명 |
 |---|---|---|---|
-| `rust-api` | `RUST_LOG` | `rust_api=debug,grpc_service=info,store_postgres=info,tower_http=debug` | 로그 레벨 필터 |
+| `rust-api` | `RUST_LOG` | `rust_api=debug,grpc_service=info,tower_http=debug` | 로그 레벨 필터 |
 | `rust-api` | `ALLOWED_ORIGINS` | *(미설정 시 로컬 기본 오리진)* | 허용할 CORS Origin 목록 (쉼표 구분) |
 | `rust-api` / `grpc-service` | `API_KEY` | *(미설정 시 비활성화)* | REST(`POST`/`PUT`/`DELETE`) 및 gRPC(`CreateItem`/`DeleteItem`) 쓰기 보호용 API 키 |
 | `rust-api` | `MAX_CONCURRENCY` | `1024` | RIF 백프레셔 / `503` Load Shedding 임계치 (`Semaphore::MAX_PERMITS` 상한 검증) |
-| `rust-api` | `MAX_IN_MEMORY_ITEMS` | `50000` | 인메모리 어댑터 최대 저장 항목 수 |
-| `rust-api` / `grpc-service` | `DATABASE_URL` | *(미설정 시 InMemory)* | PostgreSQL 접속 URI (설정 시 `PostgresItemRepository` 활성화 및 자동 마이그레이션) |
-| `rust-api` / `grpc-service` | `DB_MAX_CONNECTIONS` | `cores * 2` (`4..=32`) | PostgreSQL 커넥션 풀 최대 연결 수 (`1..=200`, 호스트 코어 수 기반 기본값 산출) |
-| `rust-api` / `grpc-service` | `DB_STATEMENT_TIMEOUT_MS` | `5000` | PostgreSQL 세션 쿼리 타임아웃 ms (`100..=60000`, Direct PG는 startup `options` 적용; PgBouncer 경유 시 `IGNORE_STARTUP_PARAMETERS=options`로 인해 PG 서버/Role 기본값 + `QUERY_TIMEOUT` 백스톱 사용) |
-| `rust-api` / `grpc-service` | `DB_SEARCH_MAX_CONCURRENCY` | `DB_MAX_CONNECTIONS / 2` | FTS `search()` 전용 Bulkhead 세마포어 상한 (`1..=DB_MAX_CONNECTIONS`) |
-| `rust-api` / `grpc-service` | `DB_STATEMENT_CACHE_CAPACITY` | `100` | `sqlx` 커넥션별 Prepared Statement LRU 캐시 크기 (`0..=1000`, PgBouncer `MAX_PREPARED_STATEMENTS` 이하 권장) |
-| `rust-api` / `grpc-service` | `DB_RUN_MIGRATIONS` | `true` | 기동 시 SQLx 마이그레이션 실행 여부 (PgBouncer Transaction Pooling·다중 레플리카는 `false` 권장) |
+| `rust-api` | `MAX_IN_MEMORY_ITEMS` | `50000` | 검색 엔진 최대 저장 항목 수 |
 | `grpc-service` | `GRPC_HOST` / `GRPC_PORT` | `0.0.0.0` / `50051` | gRPC 서버 바인딩 호스트 및 포트 |
+
+> **참고**: 외부 RDB 어댑터 분리 이후 `DATABASE_URL`이 설정되어 있으면 무시되며, 기동 시 인메모리 휘발 저장임을 알리는 `WARN` 로그가 출력됩니다.
 
 ### 요청 예시
 
@@ -207,23 +187,14 @@ curl http://localhost:8080/internal/probe
 │   │   │   ├── error.rs                # thiserror 기반 AppError
 │   │   │   └── port.rs                 # ItemRepository 저장소 계약
 │   │   └── tests/                      # 도메인 모델·페이지 커서 단위 테스트
-│   ├── store-postgres/                 # [Postgres Adapter] sqlx 0.8 + jiff-sqlx + GIN FTS + Keyset
-│   │   ├── build.rs
-│   │   ├── migrations/
-│   │   │   ├── 0001_create_items.sql   # items 테이블 + tsvector GIN + Keyset 인덱스
-│   │   │   └── 0002_tune_fts_storage.sql # search_tsv STORAGE MAIN + LZ4 TOAST 압축 튜닝
-│   │   ├── src/
-│   │   │   └── lib.rs                  # PostgresPoolConfig, PostgresItemRepository (순수 프로덕션 코드)
-│   │   └── tests/                      # PostgreSQL 설정·DDL·격리 라이브 테스트
 │   ├── grpc-service/                   # [gRPC Adapter] tonic HTTP/2 + Protobuf 서버
 │   │   ├── build.rs
 │   │   ├── proto/items.proto
 │   │   ├── src/{lib.rs,main.rs}
-│   │   └── tests/                      # gRPC Unary/Streaming 및 REST↔gRPC 공유 스토리지 테스트
-│   └── test-support/                   # [dev-dependencies 전용] DB 스키마 격리 하네스·공용 arXiv 픽스처
+│   │   └── tests/                      # gRPC Unary/Streaming 및 API_KEY 인증 테스트
+│   └── test-support/                   # [dev-dependencies 전용] 공용 arXiv 픽스처
 ├── tests/                              # 워크스페이스 통합·설정·프로브·인메모리 저장소 테스트 (`internal/` 포함)
 │   └── integration_test.rs             # REST, API Key 인증, Keyset 페이징, RIF Shedding 통합 테스트
-├── docker-compose.yml                  # 로컬 PostgreSQL 16 + PgBouncer(--profile pgbouncer)
 ├── flake.nix                           # Nix Flakes 재현 가능 개발/빌드 환경 (`flake.lock` 포함)
 ├── Dockerfile                          # 멀티 스테이지 빌드 (보안 강화 + 자체 헬스체크)
 ├── k8s/                                # Deployment (RollingUpdate), Service, HPA (2~10 Pods)
@@ -231,6 +202,23 @@ curl http://localhost:8080/internal/probe
 └── .github/workflows/
     └── ci-cd.yaml                      # CI/CD 파이프라인 (RustSec 감사 + Workspace 테스트)
 ```
+
+---
+
+## 설계 원칙 & 로드맵 (Roadmap)
+
+### 핵심 설계 원칙
+1. **엔진별 고유 아키텍처 독립 설계 (억지 공통 포트 배제)**: 순수 Rust 인메모리/임베디드 검색 코어와 OpenSearch 파이프라인을 하나의 최소공통분모 인터페이스에 억지로 끼워 맞추지 않고, 각 엔진의 고유 데이터 모델과 강점에 맞춰 독립 크레이트로 설계합니다.
+2. **재사용 가능한 제로 의존성 코어**: 코어 검색 엔진 크레이트는 웹(Axum)·gRPC·외부 클라이언트 의존성을 `0`으로 유지하여, 다른 Rust 프로젝트에서 `Cargo.toml` 의존성 한 줄로 임베딩하거나 `2.0 MB` 컨테이너로 즉시 배포할 수 있게 합니다.
+3. **3단 분리 벤치마킹**:
+   - `benches/*.rs` (`criterion`, Git 포함): 토크나이저·BM25·Top-K Heap 나노/마이크로초 회귀 측정 (`cargo bench`)
+   - `local-labs/` (Git 제외): 대용량 실제 논문 데이터(`arxiv-200k.jsonl`) 기반 E2E `fortio` 부하 테스트 및 메모리/CPU 프로파일링
+   - [jinhosoon/rdb-benchmark-lab](https://github.com/jinhosoon/rdb-benchmark-lab): 외부 RDB(PostgreSQL 16 vs MySQL 8.4) 10만 건 비교 아카이브
+
+### 단계별 진행 로드맵
+- **[완료] Foundation (현재 `main` / PR #11)**: 순수 Rust 역색인 + Okapi BM25 Top-K 엔진(`6,330 QPS`, `p99 170 µs`), `Arc<Item>` 64-Shard `RwLock`, Keyset 커서 페이징, Lock-free CAS RIF `503` 백프레셔, REST/gRPC 상수 시간 `API_KEY` 인증, `2.0 MB` 컨테이너 · Nix Flake · Argo CD + K8s HPA(`2 → 6` Pod 무중단 증설) 실측 검증
+- **[예정] Step 1 — `crates/search-core` 독립 & 마이크로 벤치마크**: 인메모리 검색 엔진을 독립 라이브러리 크레이트로 분리, `criterion` 벤치마크(`benches/`) 및 CI 컴파일 체크(`cargo bench --no-run`) 추가, 과학 논문용 토크나이저 고도화, 단일 프로세스 REST+gRPC 인덱스 공유
+- **[예정] Step 2 — `crates/opensearch-pipeline` (독립 설계)**: OpenSearch 과학 논문 전용 Custom Analyzer·매핑 튜닝, 20만 건 `arxiv-200k.jsonl` 비동기 스트리밍 `_bulk` 색인 파이프라인(메모리·처리량 프로파일링), LM 근거 탐색용 Hybrid Search(BM25 + Vector k-NN / RRF) 및 `search-core` vs `OpenSearch` 실측 비교
 
 ## 보안 설계
 

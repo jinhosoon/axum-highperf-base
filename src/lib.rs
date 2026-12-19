@@ -11,5 +11,3 @@ pub use config::AppConfig;
 pub use http::create_router;
 pub use http::probe::{LoadTracker, ProbeSnapshot};
 pub use store::{InMemoryItemRepository, ItemRepo};
-#[cfg(feature = "postgres")]
-pub use store::PostgresItemRepository;

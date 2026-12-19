@@ -247,9 +247,8 @@ async fn in_memory_and_item_repo_cover_capacity_empty_update_and_conversions() {
         .unwrap()
         .is_empty());
 
-    // ItemRepo::from_config(None -> InMemory), in_memory_with_max_items, From<InMemoryItemRepository> 검증
+    // ItemRepo::from_config, in_memory_with_max_items, From<InMemoryItemRepository> 검증
     let mut cfg = AppConfig::from_env();
-    cfg.database_url = None;
     cfg.max_in_memory_items = 10;
     let from_cfg = ItemRepo::from_config(&cfg).await.unwrap();
     assert_eq!(from_cfg.backend_name(), "InMemory");
