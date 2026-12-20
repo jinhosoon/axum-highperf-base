@@ -2,12 +2,13 @@ use std::error::Error;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use rust_api::domain::{
+use domain::{
+    constant_time_eq,
     error::AppError,
     model::{CreateItem, Item, ScoredItem, SearchQuery},
+    port::ItemRepository,
 };
-use rust_api::http::middleware::constant_time_eq;
-use rust_api::store::ItemRepo;
+use search_core::SearchEngine;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -58,21 +59,21 @@ fn parse_uuid(raw: &str) -> Result<Uuid, Status> {
     Uuid::parse_str(raw.trim()).map_err(|_| Status::invalid_argument("Invalid item UUID format"))
 }
 
-/// Tonic gRPC inbound adapter reusing `rust-api`'s `ItemRepo` and BM25 engine.
+/// Tonic gRPC inbound adapter wrapping the standalone `search-core` `SearchEngine`.
 #[derive(Debug, Clone)]
 pub struct GrpcItemService {
-    repo: ItemRepo,
+    engine: SearchEngine,
     api_key: Option<Arc<str>>,
 }
 
 impl GrpcItemService {
-    pub fn new(repo: impl Into<ItemRepo>) -> Self {
-        Self::with_api_key(repo, None)
+    pub fn new(engine: SearchEngine) -> Self {
+        Self::with_api_key(engine, None)
     }
 
-    pub fn with_api_key(repo: impl Into<ItemRepo>, api_key: Option<Arc<str>>) -> Self {
+    pub fn with_api_key(engine: SearchEngine, api_key: Option<Arc<str>>) -> Self {
         Self {
-            repo: repo.into(),
+            engine,
             api_key: api_key.filter(|k| !k.is_empty()),
         }
     }
@@ -112,7 +113,7 @@ impl ItemService for GrpcItemService {
         self.authorize_write(request.metadata())?;
         let req = request.into_inner();
         let item = self
-            .repo
+            .engine
             .create(CreateItem {
                 title: req.title,
                 content: req.content,
@@ -129,7 +130,7 @@ impl ItemService for GrpcItemService {
     ) -> Result<Response<pb::ItemReply>, Status> {
         let id = parse_uuid(&request.into_inner().id)?;
         let item = self
-            .repo
+            .engine
             .find_by_id(id)
             .await
             .map_err(app_error_to_status)?
@@ -144,7 +145,7 @@ impl ItemService for GrpcItemService {
     ) -> Result<Response<pb::DeleteItemReply>, Status> {
         self.authorize_write(request.metadata())?;
         let id = parse_uuid(&request.into_inner().id)?;
-        self.repo.delete(id).await.map_err(app_error_to_status)?;
+        self.engine.delete(id).await.map_err(app_error_to_status)?;
         Ok(Response::new(pb::DeleteItemReply { deleted: true }))
     }
 
@@ -155,7 +156,7 @@ impl ItemService for GrpcItemService {
         let req = request.into_inner();
         let limit = (req.limit > 0).then_some(req.limit as usize);
         let query = SearchQuery::try_new(&req.query, limit).map_err(app_error_to_status)?;
-        let results = self.repo.search(query).await.map_err(app_error_to_status)?;
+        let results = self.engine.search(query).await.map_err(app_error_to_status)?;
 
         let (tx, rx) = mpsc::channel(32);
         tokio::spawn(async move {
@@ -186,7 +187,7 @@ fn nodelay_incoming(
 /// optional `API_KEY` write protection, and graceful shutdown.
 pub async fn serve_grpc_with_listener<F>(
     listener: TcpListener,
-    repo: impl Into<ItemRepo>,
+    engine: SearchEngine,
     api_key: Option<Arc<str>>,
     shutdown: F,
 ) -> Result<(), Box<dyn Error + Send + Sync>>
@@ -194,7 +195,7 @@ where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     let local_addr = listener.local_addr()?;
-    let service = ItemServiceServer::new(GrpcItemService::with_api_key(repo, api_key));
+    let service = ItemServiceServer::new(GrpcItemService::with_api_key(engine, api_key));
 
     tracing::info!("🚀 gRPC server listening on {local_addr}");
     Server::builder()
@@ -208,7 +209,7 @@ where
 /// write protection, and graceful shutdown.
 pub async fn serve_grpc<F>(
     bind_addr: SocketAddr,
-    repo: impl Into<ItemRepo>,
+    engine: SearchEngine,
     api_key: Option<Arc<str>>,
     shutdown: F,
 ) -> Result<(), Box<dyn Error + Send + Sync>>
@@ -216,25 +217,25 @@ where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     let listener = TcpListener::bind(bind_addr).await?;
-    serve_grpc_with_listener(listener, repo, api_key, shutdown).await
+    serve_grpc_with_listener(listener, engine, api_key, shutdown).await
 }
 
 /// Spawns a live gRPC server on an ephemeral loopback port (`127.0.0.1:0`) with `TCP_NODELAY`.
 pub async fn spawn_grpc_server(
-    repo: impl Into<ItemRepo>,
+    engine: SearchEngine,
 ) -> Result<(SocketAddr, JoinHandle<()>), Box<dyn Error + Send + Sync>> {
-    spawn_grpc_server_with_api_key(repo, None).await
+    spawn_grpc_server_with_api_key(engine, None).await
 }
 
 /// Spawns a live gRPC server on an ephemeral loopback port (`127.0.0.1:0`) with `TCP_NODELAY`
 /// and optional `API_KEY` write protection.
 pub async fn spawn_grpc_server_with_api_key(
-    repo: impl Into<ItemRepo>,
+    engine: SearchEngine,
     api_key: Option<Arc<str>>,
 ) -> Result<(SocketAddr, JoinHandle<()>), Box<dyn Error + Send + Sync>> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
-    let service = ItemServiceServer::new(GrpcItemService::with_api_key(repo, api_key));
+    let service = ItemServiceServer::new(GrpcItemService::with_api_key(engine, api_key));
     let incoming = nodelay_incoming(listener);
 
     let handle = tokio::spawn(async move {

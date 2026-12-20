@@ -1,4 +1,5 @@
 pub use domain;
+pub use search_core;
 
 pub mod cli;
 pub mod config;
@@ -10,4 +11,4 @@ pub use cli::run_healthcheck;
 pub use config::AppConfig;
 pub use http::create_router;
 pub use http::probe::{LoadTracker, ProbeSnapshot};
-pub use store::{InMemoryItemRepository, ItemRepo};
+pub use store::{InMemoryItemRepository, ItemRepo, SearchEngine};

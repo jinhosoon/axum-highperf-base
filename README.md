@@ -22,9 +22,10 @@ CI/CD: Developer → GitHub → GitHub Actions (RustSec + cargo test --workspace
 
 | 크레이트 / 바이너리 | 역할 | 프로토콜 / 포트 |
 |---|---|---|
-| `domain` (`crates/domain/`) | 외부 웹/DB 의존성 없는 순수 도메인 (`Item`, Newtype, `PageCursor`/`ItemPage`, `AppError`, `ItemRepository` Port) | Library Crate |
-| `rust-api` (`src/`) | 코어 어댑터, `Arc<Item>` 64-Shard `RwLock` + Top-K `BinaryHeap` BM25 + `BTreeSet` Keyset 페이징, CAS RIF Backpressure | HTTP/1.1 (`PORT=8080`) |
-| `grpc-service` (`crates/grpc-service/`) | `ItemRepo` 재사용 `tonic` 0.14 gRPC 서버 (`Create/Get/Delete`, `SearchItemsStream`), `TCP_NODELAY` 적용 | HTTP/2 gRPC (`GRPC_PORT=50051`) |
+| `domain` (`crates/domain/`) | 외부 웹/DB 의존성 없는 순수 도메인 (`Item`, Newtype, `PageCursor`/`ItemPage`, `AppError`, `ItemRepository` Port, `constant_time_eq`) | Library Crate |
+| `search-core` (`crates/search-core/`) | 웹(Axum)·gRPC·OpenSearch·DB 의존성 **0%** 순수 Rust 검색 엔진 코어 (`Arc<Item>` 64-Shard `RwLock`, 밀집 `u32` Okapi BM25 Top-K, `BTreeSet` Keyset, `criterion` 벤치) | Library Crate |
+| `rust-api` (`src/`) | HTTP REST 검색 게이트웨이 (`ItemRepo` 래퍼, CAS RIF Backpressure, `/health`, `/ready`, `/internal/probe`) | HTTP/1.1 (`PORT=8080`) |
+| `grpc-service` (`crates/grpc-service/`) | `domain` + `search-core` 직접 의존 `tonic` 0.14 gRPC 서버 (`Create/Get/Delete`, `SearchItemsStream`, `TCP_NODELAY`) | HTTP/2 gRPC (`GRPC_PORT=50051`) |
 
 > **관련 아카이브**: PostgreSQL 16 (`PgBouncer`) vs MySQL 8.4 InnoDB 10만 건 벤치마크 및 `sqlx` 어댑터 실험은 별도 저장소 [jinhosoon/rdb-benchmark-lab](https://github.com/jinhosoon/rdb-benchmark-lab)로 분리했습니다. 이 저장소는 외부 DB 의존성 없는 **독립 실행형 Rust 검색 엔진 코어**에 집중합니다.
 >
@@ -70,9 +71,13 @@ Arch Linux 환경에서 `release` 프로파일(`opt-level = 3`, `lto = true`, `c
 > **사전 요구사항**: `crates/grpc-service` 빌드에 `protoc`(`protobuf-compiler` / `protobuf`) 실행 파일이 필요합니다. 별도로 설치하거나 아래 `nix develop` 셸에 진입하면 바로 빌드·테스트할 수 있습니다.
 
 ```bash
-# 전체 워크스페이스 테스트 및 Lint 검증
+# 전체 워크스페이스 테스트, Lint 및 벤치마크 컴파일 검증
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
+cargo bench --workspace --no-run
+
+# search-core 마이크로 벤치마크 실행 (criterion)
+cargo bench -p search-core
 
 # REST 검색 서버 실행 (http://0.0.0.0:8080)
 cargo run --release -p rust-api
@@ -171,36 +176,40 @@ curl http://localhost:8080/internal/probe
 │   ├── telemetry.rs                    # 구조화 로깅 초기화 & SIGTERM/Ctrl+C Graceful Shutdown
 │   ├── cli.rs                          # 컨테이너 자체 TCP 헬스체크 프로브 (`--healthcheck`)
 │   ├── store/
-│   │   ├── mod.rs                      # 닫힌 다형성 enum ItemRepo (0-cost 정적 디스패치)
-│   │   └── memory.rs                   # Arc<Item> 64-Shard RwLock + 밀집 u32 BM25 Top-K + BTreeSet Keyset 페이징
+│   │   └── mod.rs                      # 닫힌 다형성 enum ItemRepo (search-core::SearchEngine 래퍼)
 │   └── http/
 │       ├── mod.rs                      # Axum Router + Tower 미들웨어 + /internal/probe
 │       ├── handler.rs                  # HealthCheck + Keyset 페이징 CRUD / BM25 검색 핸들러
-│       ├── middleware.rs               # 최소 권한 CORS, 상수 시간 API Key 인증
+│       ├── middleware.rs               # 최소 권한 CORS, API Key 인증 (domain::constant_time_eq 재노출)
 │       ├── probe.rs                    # Lock-free CAS LoadTracker, RAII RifGuard, 503 Load Shedding
 │       └── error.rs                    # `HttpError(AppError)` Orphan-Rule-safe IntoResponse 변환
 ├── crates/
 │   ├── domain/                         # [Core Domain] 외부 웹/DB 프레임워크 의존성 Zero
 │   │   ├── src/
 │   │   │   ├── lib.rs
+│   │   │   ├── auth.rs                 # 상수 시간 바이트 비교 (constant_time_eq)
 │   │   │   ├── model.rs                # Newtype, PageCursor/PageQuery/ItemPage, Item, ScoredItem
 │   │   │   ├── error.rs                # thiserror 기반 AppError
 │   │   │   └── port.rs                 # ItemRepository 저장소 계약
-│   │   └── tests/                      # 도메인 모델·페이지 커서 단위 테스트
-│   ├── grpc-service/                   # [gRPC Adapter] tonic HTTP/2 + Protobuf 서버
+│   │   └── tests/                      # 도메인 모델·페이지 커서·인증 유틸 테스트
+│   ├── search-core/                    # [Pure Search Engine] 웹/gRPC/OpenSearch/DB 의존성 Zero
+│   │   ├── src/lib.rs                  # SearchEngine (64-Shard RwLock + 밀집 u32 BM25 Top-K + Keyset)
+│   │   ├── benches/bm25_bench.rs       # criterion 마이크로 벤치마크 (REAL_ARXIV_PAPERS 기준)
+│   │   └── tests/                      # CRUD/BM25/Keyset 통합 테스트 & internal/cancel_safety.rs
+│   ├── grpc-service/                   # [gRPC Adapter] domain + search-core 직접 의존 tonic 서버
 │   │   ├── build.rs
 │   │   ├── proto/items.proto
 │   │   ├── src/{lib.rs,main.rs}
 │   │   └── tests/                      # gRPC Unary/Streaming 및 API_KEY 인증 테스트
 │   └── test-support/                   # [dev-dependencies 전용] 공용 arXiv 픽스처
-├── tests/                              # 워크스페이스 통합·설정·프로브·인메모리 저장소 테스트 (`internal/` 포함)
+├── tests/                              # 워크스페이스 HTTP 통합·설정·프로브·ItemRepo 테스트
 │   └── integration_test.rs             # REST, API Key 인증, Keyset 페이징, RIF Shedding 통합 테스트
 ├── flake.nix                           # Nix Flakes 재현 가능 개발/빌드 환경 (`flake.lock` 포함)
 ├── Dockerfile                          # 멀티 스테이지 빌드 (보안 강화 + 자체 헬스체크)
 ├── k8s/                                # Deployment (RollingUpdate), Service, HPA (2~10 Pods)
 ├── docs/images/                        # 벤치마크, Argo CD GitOps, HPA 오토스케일링 실측 캡처
 └── .github/workflows/
-    └── ci-cd.yaml                      # CI/CD 파이프라인 (RustSec 감사 + Workspace 테스트)
+    └── ci-cd.yaml                      # CI/CD 파이프라인 (PR: RustSec + Clippy + Test + Bench no-run / main: GHCR)
 ```
 
 ---
@@ -216,8 +225,9 @@ curl http://localhost:8080/internal/probe
    - [jinhosoon/rdb-benchmark-lab](https://github.com/jinhosoon/rdb-benchmark-lab): 외부 RDB(PostgreSQL 16 vs MySQL 8.4) 10만 건 비교 아카이브
 
 ### 단계별 진행 로드맵
-- **[완료] Foundation (현재 `main` / PR #11)**: 순수 Rust 역색인 + Okapi BM25 Top-K 엔진(`6,330 QPS`, `p99 170 µs`), `Arc<Item>` 64-Shard `RwLock`, Keyset 커서 페이징, Lock-free CAS RIF `503` 백프레셔, REST/gRPC 상수 시간 `API_KEY` 인증, `2.0 MB` 컨테이너 · Nix Flake · Argo CD + K8s HPA(`2 → 6` Pod 무중단 증설) 실측 검증
-- **[예정] Step 1 — `crates/search-core` 독립 & 마이크로 벤치마크**: 인메모리 검색 엔진을 독립 라이브러리 크레이트로 분리, `criterion` 벤치마크(`benches/`) 및 CI 컴파일 체크(`cargo bench --no-run`) 추가, 과학 논문용 토크나이저 고도화, 단일 프로세스 REST+gRPC 인덱스 공유
+- **[완료] Foundation (PR #11)**: 외부 RDB 코드를 [rdb-benchmark-lab](https://github.com/jinhosoon/rdb-benchmark-lab)으로 분리, 순수 Rust 역색인 + Okapi BM25 Top-K 엔진(`6,330 QPS`, `p99 170 µs`), `Arc<Item>` 64-Shard `RwLock`, Keyset 커서 페이징, Lock-free CAS RIF `503` 백프레셔, REST/gRPC 상수 시간 `API_KEY` 인증, `2.0 MB` 컨테이너 · Nix Flake · Argo CD + K8s HPA(`2 → 6` Pod 무중단 증설) 실측 검증
+- **[완료] Step 1-A — `crates/search-core` 독립 & 마이크로 벤치마크**: `SearchEngine`을 독립 순수 라이브러리 크레이트(`crates/search-core`)로 추출, `domain::constant_time_eq` 이동으로 `grpc-service → rust-api` 역의존 제거, `criterion` 벤치마크(`benches/bm25_bench.rs`) 및 CI `pull_request` / `clippy` / `cargo bench --no-run` 게이트 추가
+- **[예정] Step 1-B — 단일 프로세스 통합 & 과학 논문 분석기 고도화**: 단일 프로세스 듀얼 포트(REST+gRPC 인덱스 공유), 과학 논문 토크나이저(약어/기호 보존, 불용어/어간), `arxiv-200k.jsonl` 기동 로더 및 `/ready` 워밍업 게이트 + E2E `fortio`/Flamegraph 실측
 - **[예정] Step 2 — `crates/opensearch-pipeline` (독립 설계)**: OpenSearch 과학 논문 전용 Custom Analyzer·매핑 튜닝, 20만 건 `arxiv-200k.jsonl` 비동기 스트리밍 `_bulk` 색인 파이프라인(메모리·처리량 프로파일링), LM 근거 탐색용 Hybrid Search(BM25 + Vector k-NN / RRF) 및 `search-core` vs `OpenSearch` 실측 비교
 
 ## 보안 설계

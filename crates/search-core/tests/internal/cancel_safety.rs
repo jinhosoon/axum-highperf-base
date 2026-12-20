@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test]
 async fn cancelled_create_does_not_leak_count_or_desync_index() {
-    let repo = InMemoryItemRepository::new();
+    let repo = SearchEngine::new();
     let idx_guard = repo.index.write().await;
 
     {
@@ -35,7 +35,7 @@ async fn cancelled_create_does_not_leak_count_or_desync_index() {
 
 #[tokio::test]
 async fn cancelled_delete_preserves_item_and_index_consistency() {
-    let repo = InMemoryItemRepository::new();
+    let repo = SearchEngine::new();
     let item1 = repo
         .create(CreateItem {
             title: "grpc grpc".to_string(),
@@ -84,7 +84,7 @@ async fn cancelled_delete_preserves_item_and_index_consistency() {
 
 #[tokio::test]
 async fn cancelled_update_preserves_original_item_and_index() {
-    let repo = InMemoryItemRepository::new();
+    let repo = SearchEngine::new();
     let created = repo
         .create(CreateItem {
             title: "original title".to_string(),

@@ -1,7 +1,9 @@
+pub mod auth;
 pub mod error;
 pub mod model;
 pub mod port;
 
+pub use auth::constant_time_eq;
 pub use error::AppError;
 pub use model::{
     CreateItem, Item, ItemContent, ItemPage, ItemTitle, PageCursor, PageQuery, ScoredItem,
