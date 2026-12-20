@@ -29,7 +29,7 @@ CI/CD: Developer → GitHub → GitHub Actions (RustSec + cargo test --workspace
 
 > **관련 아카이브**: PostgreSQL 16 (`PgBouncer`) vs MySQL 8.4 InnoDB 10만 건 벤치마크 및 `sqlx` 어댑터 실험은 별도 저장소 [jinhosoon/rdb-benchmark-lab](https://github.com/jinhosoon/rdb-benchmark-lab)로 분리했습니다. 이 저장소는 외부 DB 의존성 없는 **독립 실행형 Rust 검색 엔진 코어**에 집중합니다.
 >
-> **프로세스 상태 안내**: 외부 DB 분리 이후 현재 `rust-api`(`:8080`)와 `grpc-service`(`:50051`)는 각각 독립된 프로세스 인메모리 인덱스로 구동됩니다(재시작 시 휘발). 단일 프로세스 듀얼 포트(REST+gRPC 인덱스 공유) 및 독립 `crates/search-core` 추출은 아래 로드맵 Step 1에서 진행됩니다.
+> **프로세스 상태 안내**: 독립 `crates/search-core` 추출은 완료(Step 1-A)되었습니다. 다만 현재 `rust-api`(`:8080`)와 `grpc-service`(`:50051`)는 아직 각각 독립된 프로세스 인메모리 인덱스로 구동됩니다(재시작 시 휘발). 단일 프로세스 듀얼 포트(REST+gRPC 인덱스 공유) 통합은 아래 로드맵 Step 1-B에서 진행됩니다.
 
 ## 기술 스택
 
@@ -166,10 +166,10 @@ curl http://localhost:8080/internal/probe
 
 ## 프로젝트 구조 (Cargo Workspace 아키텍처)
 
-> 타입 주도 도메인 설계(Newtype · `thiserror`), 제네릭 전염 없는 닫힌 `enum ItemRepo` 정적 디스패치, Tower 미들웨어 구성(Composition)을 코어로 두고 `grpc-service`가 `rust-api`의 도메인/스토리지 계약을 재사용합니다.
+> 타입 주도 도메인 설계(Newtype · `thiserror`), 제네릭 전염 없는 닫힌 `enum ItemRepo` 정적 디스패치, Tower 미들웨어 구성(Composition)을 코어로 두고 `grpc-service`는 `rust-api`를 거치지 않고 `domain`과 `search-core`에 직접 의존합니다.
 
 ```text
-├── src/                                # [HTTP Adapter & Memory Engine (`rust-api`)]
+├── src/                                # [HTTP Adapter (`rust-api`)]
 │   ├── main.rs                         # 엔트리포인트: 로깅, DI 조립, Axum HTTP 서버
 │   ├── lib.rs                          # 라이브러리 모듈 & `domain` 재노출
 │   ├── config.rs                       # 환경변수 1회 로드 및 범위 검증
