@@ -1,7 +1,6 @@
 use std::process::ExitCode;
 
-use rust_api::{run_healthcheck, serve_unified, telemetry, AppConfig, ItemRepo, WritePolicy};
-use tokio::net::TcpListener;
+use rust_api::{run_healthcheck, serve_unified_from_config, telemetry, AppConfig, ItemRepo, WritePolicy};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -49,37 +48,8 @@ async fn main() -> ExitCode {
         "Storage adapter initialized"
     );
 
-    let http_listener = match TcpListener::bind(config.bind_addr()).await {
-        Ok(listener) => listener,
-        Err(err) => {
-            tracing::error!(addr = %config.bind_addr(), error = %err, "Failed to bind HTTP TCP listener");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let grpc_listener = match config.grpc_socket_addr() {
-        Some(Ok(addr)) => match TcpListener::bind(addr).await {
-            Ok(listener) => Some(listener),
-            Err(err) => {
-                tracing::error!(addr = %addr, error = %err, "Failed to bind gRPC TCP listener");
-                return ExitCode::FAILURE;
-            }
-        },
-        Some(Err(err)) => {
-            tracing::error!(error = %err, "Invalid GRPC_HOST:GRPC_PORT socket address");
-            return ExitCode::FAILURE;
-        }
-        None => None,
-    };
-
-    if let Err(err) = serve_unified(
-        http_listener,
-        grpc_listener,
-        repository,
-        &config,
-        telemetry::shutdown_signal(),
-    )
-    .await
+    if let Err(err) =
+        serve_unified_from_config(repository, &config, telemetry::shutdown_signal()).await
     {
         tracing::error!(error = %err, "Unified server exited with error");
         return ExitCode::FAILURE;

@@ -1,11 +1,17 @@
 use std::error::Error;
 use std::future::Future;
+use std::io;
 use std::time::Duration;
 
 use domain::LoadTracker;
-use grpc_service::{serve_grpc_with_listener, GrpcServerConfig};
+use grpc_service::{
+    bounded_nodelay_incoming_with_handle, serve_grpc_with_incoming, tokio_stream,
+    tonic::transport::server::Connected, GrpcServerConfig,
+};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
+use tokio_stream::Stream;
 
 use crate::config::AppConfig;
 use crate::http::create_router_with_tracker;
@@ -18,11 +24,32 @@ async fn wait_for_shutdown(mut rx: watch::Receiver<bool>) {
     }
 }
 
+/// `AppConfig`에 지정된 HTTP 및 선택적 gRPC 주소를 바인딩하여 통합 서버를 구동합니다.
+/// gRPC 바인딩 실패 시 이미 열린 HTTP 리스너는 즉시 드롭됩니다.
+pub async fn serve_unified_from_config<F>(
+    repo: ItemRepo,
+    config: &AppConfig,
+    shutdown: F,
+) -> Result<(), Box<dyn Error + Send + Sync>>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let http_listener = TcpListener::bind(config.bind_addr()).await?;
+    let grpc_listener = match config.grpc_socket_addr() {
+        Some(Ok(addr)) => Some(TcpListener::bind(addr).await?),
+        Some(Err(err)) => return Err(Box::new(err)),
+        None => None,
+    };
+
+    serve_unified(http_listener, grpc_listener, repo, config, shutdown).await
+}
+
 /// 단일 프로세스 안에서 REST(`http_listener`)와 선택적 gRPC(`grpc_listener`, A안 `GRPC_PORT` 설정 시)를
 /// **동일한 `ItemRepo`(`SearchEngine`) · `WritePolicy` · `LoadTracker` 예산**으로 동시 구동합니다.
 ///
 /// - 라이브러리 함수이므로 `std::process::exit`를 호출하지 않습니다.
-/// - `INITIAL_CORPUS_JSONL` 적재 실패/패닉 시 `shutdown` 신호를 브로드캐스트하여 두 리스너를 모두 닫고 `Err`를 반환합니다.
+/// - `INITIAL_CORPUS_JSONL` 적재 실패/패닉 또는 HTTP/gRPC 중 한쪽 서버의 조기 실패 시
+///   즉시 `shutdown` 신호를 브로드캐스트해 두 리스너를 모두 닫고 `Err`를 반환합니다.
 /// - 외부 `shutdown` 신호가 먼저 도달하면 진행 중인 로더를 `abort()`하고 `Cancelled`를 무시한 뒤 `Ok(())`를 반환합니다.
 pub async fn serve_unified<F>(
     http_listener: TcpListener,
@@ -32,6 +59,51 @@ pub async fn serve_unified<F>(
     shutdown: F,
 ) -> Result<(), Box<dyn Error + Send + Sync>>
 where
+    F: Future<Output = ()> + Send + 'static,
+{
+    match grpc_listener {
+        Some(g_listener) => {
+            let g_addr = g_listener.local_addr()?;
+            let (incoming, accept_task) =
+                bounded_nodelay_incoming_with_handle(g_listener, config.grpc_max_connections);
+            tracing::info!(
+                addr = %g_addr,
+                max_connections = config.grpc_max_connections,
+                max_concurrent_streams = config.grpc_max_concurrent_streams,
+                timeout_secs = config.request_timeout_secs,
+                "🚀 gRPC server listening"
+            );
+            let res =
+                serve_unified_with_incoming(http_listener, Some(incoming), repo, config, shutdown)
+                    .await;
+            let _ = accept_task.await;
+            res
+        }
+        None => {
+            serve_unified_with_incoming(
+                http_listener,
+                Option::<tokio_stream::Empty<io::Result<tokio::net::TcpStream>>>::None,
+                repo,
+                config,
+                shutdown,
+            )
+            .await
+        }
+    }
+}
+
+/// 커스텀 gRPC incoming 스트림을 받는 통합 서버 실행 함수 (테스트에서 조기 accept 에러 전파 검증에 사용).
+pub async fn serve_unified_with_incoming<I, IO, IE, F>(
+    http_listener: TcpListener,
+    grpc_incoming: Option<I>,
+    repo: ItemRepo,
+    config: &AppConfig,
+    shutdown: F,
+) -> Result<(), Box<dyn Error + Send + Sync>>
+where
+    I: Stream<Item = Result<IO, IE>> + Send + 'static,
+    IO: AsyncRead + AsyncWrite + Connected + Unpin + Send + 'static,
+    IE: Into<Box<dyn Error + Send + Sync>> + Send + 'static,
     F: Future<Output = ()> + Send + 'static,
 {
     let (shutdown_tx, shutdown_rx_http) = watch::channel(false);
@@ -64,22 +136,22 @@ where
     );
     tracing::info!("🚀 HTTP server listening on {}", http_listener.local_addr()?);
 
-    let http_task = tokio::spawn(async move {
+    let mut http_task = tokio::spawn(async move {
         axum::serve(http_listener, app)
             .with_graceful_shutdown(wait_for_shutdown(shutdown_rx_http))
             .await
             .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)
     });
 
-    let grpc_task = grpc_listener.map(|g_listener| {
+    let mut grpc_task = grpc_incoming.map(|incoming| {
         let engine = repo.as_search_engine().clone();
         let mut grpc_cfg = GrpcServerConfig::new(write_policy, shared_tracker);
         grpc_cfg.request_timeout = Duration::from_secs(config.request_timeout_secs);
         grpc_cfg.max_connections = config.grpc_max_connections;
         grpc_cfg.max_concurrent_streams = config.grpc_max_concurrent_streams;
         tokio::spawn(async move {
-            serve_grpc_with_listener(
-                g_listener,
+            serve_grpc_with_incoming(
+                incoming,
                 engine,
                 grpc_cfg,
                 wait_for_shutdown(shutdown_rx_grpc),
@@ -90,55 +162,100 @@ where
 
     tokio::pin!(shutdown);
     let mut loader_done = loader_handle.is_none();
+    let mut http_done = false;
+    let mut grpc_done = grpc_task.is_none();
+    let mut failure: Option<Box<dyn Error + Send + Sync>> = None;
 
-    let failure: Option<Box<dyn Error + Send + Sync>> = tokio::select! {
-        biased;
-        // 외부 SIGTERM/Ctrl+C가 항상 최우선 (로더 에러와 동시 발생 시 정상 종료 우선)
-        _ = &mut shutdown => {
-            if let Some(abort) = &loader_abort {
-                abort.abort();
+    loop {
+        tokio::select! {
+            biased;
+            // 1. 외부 SIGTERM/Ctrl+C가 항상 최우선 (로더/서버 에러와 동시 발생 시 정상 종료 우선)
+            _ = &mut shutdown => {
+                if let Some(abort) = &loader_abort {
+                    abort.abort();
+                }
+                let _ = shutdown_tx.send(true);
+                break;
             }
-            let _ = shutdown_tx.send(true);
-            None
+            // 2. 코퍼스 로더 감시 (성공 시 pending으로 전환되어 서버 계속 구동; 실패/패닉 시 fail-fast 전파)
+            loader_res = async {
+                match loader_handle.as_mut() {
+                    Some(handle) => handle.await,
+                    None => std::future::pending().await,
+                }
+            }, if !loader_done => {
+                loader_done = true;
+                match loader_res {
+                    Ok(Ok(_stats)) => {}
+                    Ok(Err(err)) => {
+                        tracing::error!(
+                            error = %err,
+                            "Initial corpus load failed; initiating fail-fast server shutdown"
+                        );
+                        failure = Some(Box::new(err));
+                        let _ = shutdown_tx.send(true);
+                        break;
+                    }
+                    Err(join_err) if join_err.is_cancelled() => {
+                        let _ = shutdown_tx.send(true);
+                        break;
+                    }
+                    Err(join_err) => {
+                        tracing::error!(
+                            error = %join_err,
+                            "Initial corpus loader panicked; initiating fail-fast server shutdown"
+                        );
+                        failure = Some(Box::new(join_err));
+                        let _ = shutdown_tx.send(true);
+                        break;
+                    }
+                }
+            }
+            // 3. HTTP 서버 조기 종료/에러 감시 -> 즉시 gRPC 리스너 닫고 Err 반환
+            http_res = &mut http_task, if !http_done => {
+                http_done = true;
+                let _ = shutdown_tx.send(true);
+                match http_res {
+                    Ok(Ok(())) => {
+                        failure = Some("HTTP server exited unexpectedly before shutdown".into());
+                    }
+                    Ok(Err(err)) => {
+                        tracing::error!(error = %err, "HTTP server failed; stopping gRPC server");
+                        failure = Some(err);
+                    }
+                    Err(join_err) => {
+                        tracing::error!(error = %join_err, "HTTP server task panicked; stopping gRPC server");
+                        failure = Some(Box::new(join_err));
+                    }
+                }
+                break;
+            }
+            // 4. gRPC 서버 조기 종료/에러 감시 -> 즉시 HTTP 리스너 닫고 Err 반환
+            grpc_res = async {
+                match grpc_task.as_mut() {
+                    Some(task) => task.await,
+                    None => std::future::pending().await,
+                }
+            }, if !grpc_done => {
+                grpc_done = true;
+                let _ = shutdown_tx.send(true);
+                match grpc_res {
+                    Ok(Ok(())) => {
+                        failure = Some("gRPC server exited unexpectedly before shutdown".into());
+                    }
+                    Ok(Err(err)) => {
+                        tracing::error!(error = %err, "gRPC server failed; stopping HTTP server");
+                        failure = Some(err);
+                    }
+                    Err(join_err) => {
+                        tracing::error!(error = %join_err, "gRPC server task panicked; stopping HTTP server");
+                        failure = Some(Box::new(join_err));
+                    }
+                }
+                break;
+            }
         }
-        loader_res = async {
-            if let Some(handle) = loader_handle.as_mut() {
-                handle.await
-            } else {
-                std::future::pending().await
-            }
-        }, if !loader_done => {
-            loader_done = true;
-            match loader_res {
-                Ok(Ok(_stats)) => {
-                    // 로더 성공 시에는 셧다운을 트리거하지 않고 외부 종료 신호까지 계속 서빙
-                    shutdown.await;
-                    let _ = shutdown_tx.send(true);
-                    None
-                }
-                Ok(Err(err)) => {
-                    tracing::error!(
-                        error = %err,
-                        "Initial corpus load failed; initiating fail-fast server shutdown"
-                    );
-                    let _ = shutdown_tx.send(true);
-                    Some(Box::new(err))
-                }
-                Err(join_err) if join_err.is_cancelled() => {
-                    let _ = shutdown_tx.send(true);
-                    None
-                }
-                Err(join_err) => {
-                    tracing::error!(
-                        error = %join_err,
-                        "Initial corpus loader panicked; initiating fail-fast server shutdown"
-                    );
-                    let _ = shutdown_tx.send(true);
-                    Some(Box::new(join_err))
-                }
-            }
-        }
-    };
+    }
 
     if !loader_done {
         if let Some(abort) = loader_abort {
@@ -151,27 +268,42 @@ where
         }
     }
 
-    let http_res = http_task.await;
-    let grpc_res = match grpc_task {
-        Some(task) => Some(task.await),
-        None => None,
-    };
-
-    if let Some(err) = failure {
-        return Err(err);
-    }
-    match http_res {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => return Err(e),
-        Err(join_err) => return Err(Box::new(join_err)),
-    }
-    if let Some(res) = grpc_res {
-        match res {
+    if !http_done {
+        match http_task.await {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(e),
-            Err(join_err) => return Err(Box::new(join_err)),
+            Ok(Err(err)) => {
+                if failure.is_none() {
+                    failure = Some(err);
+                }
+            }
+            Err(join_err) => {
+                if failure.is_none() {
+                    failure = Some(Box::new(join_err));
+                }
+            }
         }
     }
 
-    Ok(())
+    if !grpc_done {
+        if let Some(task) = grpc_task {
+            match task.await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    if failure.is_none() {
+                        failure = Some(err);
+                    }
+                }
+                Err(join_err) => {
+                    if failure.is_none() {
+                        failure = Some(Box::new(join_err));
+                    }
+                }
+            }
+        }
+    }
+
+    match failure {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }

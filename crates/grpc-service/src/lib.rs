@@ -26,6 +26,9 @@ use tonic::{
 };
 use uuid::Uuid;
 
+pub use tokio_stream;
+pub use tonic;
+
 pub mod pb {
     tonic::include_proto!("items.v1");
 }
@@ -440,7 +443,7 @@ pub fn bounded_nodelay_incoming(
     bounded_nodelay_incoming_with_handle(listener, max_connections).0
 }
 
-fn bounded_nodelay_incoming_with_handle(
+pub fn bounded_nodelay_incoming_with_handle(
     listener: TcpListener,
     max_connections: usize,
 ) -> (BoundedNodelayIncoming, JoinHandle<()>) {

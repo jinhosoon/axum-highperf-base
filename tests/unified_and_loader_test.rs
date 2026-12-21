@@ -619,3 +619,111 @@ async fn serve_unified_aborts_in_progress_loader_and_returns_ok_on_shutdown() {
         "external shutdown during warm-up must return Ok(()), got: {res:?}"
     );
 }
+
+#[tokio::test]
+async fn serve_unified_from_config_fails_when_grpc_port_is_occupied() {
+    let occupied_grpc = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let occupied_port = occupied_grpc.local_addr().unwrap().port();
+    let http_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_port = http_probe.local_addr().unwrap().port();
+    drop(http_probe);
+
+    let cfg = AppConfig {
+        host: "127.0.0.1".to_string(),
+        port: http_port,
+        grpc_host: "127.0.0.1".to_string(),
+        grpc_port: Some(occupied_port),
+        grpc_max_connections: 32,
+        grpc_max_concurrent_streams: 16,
+        initial_corpus_jsonl: None,
+        allowed_origins: vec![],
+        api_key: None,
+        allow_unauthenticated_writes: false,
+        max_concurrency: 64,
+        max_in_memory_items: 100,
+        request_timeout_secs: 5,
+    };
+
+    let res = rust_api::serve_unified_from_config(
+        ItemRepo::in_memory(),
+        &cfg,
+        std::future::pending(),
+    )
+    .await;
+    assert!(
+        res.is_err(),
+        "occupied gRPC port must fail serve_unified_from_config"
+    );
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", http_port))
+            .await
+            .is_err(),
+        "HTTP listener must be released when gRPC bind fails"
+    );
+    drop(occupied_grpc);
+}
+
+#[tokio::test]
+async fn serve_unified_propagates_early_grpc_error_and_closes_http_listener() {
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+
+    let cfg = AppConfig {
+        host: "127.0.0.1".to_string(),
+        port: http_addr.port(),
+        grpc_host: "127.0.0.1".to_string(),
+        grpc_port: None,
+        grpc_max_connections: 32,
+        grpc_max_concurrent_streams: 16,
+        initial_corpus_jsonl: None,
+        allowed_origins: vec![],
+        api_key: None,
+        allow_unauthenticated_writes: false,
+        max_concurrency: 64,
+        max_in_memory_items: 100,
+        request_timeout_secs: 5,
+    };
+
+    // Custom incoming stream yields a fatal IO error after a brief delay so HTTP is already serving
+    let (err_tx, err_rx) =
+        tokio::sync::mpsc::channel::<std::io::Result<tokio::net::TcpStream>>(1);
+    let failing_incoming = rust_api::grpc_service::tokio_stream::wrappers::ReceiverStream::new(err_rx);
+
+    let server_handle = tokio::spawn(async move {
+        rust_api::serve_unified_with_incoming(
+            http_listener,
+            Some(failing_incoming),
+            ItemRepo::in_memory(),
+            &cfg,
+            std::future::pending(),
+        )
+        .await
+    });
+
+    // Wait until HTTP listener is actually up
+    let mut ready = false;
+    for _ in 0..50 {
+        if tokio::net::TcpStream::connect(http_addr).await.is_ok() {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(ready, "HTTP server should be listening before gRPC fails");
+
+    // Inject fatal gRPC accept error by closing incoming stream (early unexpected gRPC exit)
+    drop(err_tx);
+
+    let res = tokio::time::timeout(Duration::from_secs(5), server_handle)
+        .await
+        .expect("serve_unified_with_incoming must exit quickly when gRPC ends early")
+        .unwrap();
+    assert!(
+        res.is_err(),
+        "early gRPC termination must return Err from serve_unified_with_incoming"
+    );
+    assert!(
+        tokio::net::TcpStream::connect(http_addr).await.is_err(),
+        "HTTP listener must be closed after early gRPC termination"
+    );
+}
