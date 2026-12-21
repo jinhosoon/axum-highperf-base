@@ -8,7 +8,7 @@ use http_body_util::BodyExt;
 use rust_api::{
     domain::error::AppError,
     http::error::HttpError,
-    run_healthcheck, AppConfig, LoadTracker,
+    run_healthcheck, AppConfig, LoadTracker, WritePolicy,
 };
 
 #[test]
@@ -65,6 +65,38 @@ fn parse_optional_port_and_path_handle_empty_zero_and_valid_inputs() {
     );
     cfg.grpc_port = None;
     assert!(cfg.grpc_socket_addr().is_none());
+}
+
+#[test]
+fn parse_bool_flag_and_grpc_limits_enforce_fail_closed_defaults() {
+    assert!(!AppConfig::parse_bool_flag(None));
+    assert!(!AppConfig::parse_bool_flag(Some("")));
+    assert!(!AppConfig::parse_bool_flag(Some("0")));
+    assert!(!AppConfig::parse_bool_flag(Some("false")));
+    assert!(AppConfig::parse_bool_flag(Some("1")));
+    assert!(AppConfig::parse_bool_flag(Some(" TRUE ")));
+
+    assert_eq!(AppConfig::parse_grpc_max_connections(None), 32);
+    assert_eq!(AppConfig::parse_grpc_max_connections(Some("0")), 32);
+    assert_eq!(AppConfig::parse_grpc_max_connections(Some("99999")), 32);
+    assert_eq!(AppConfig::parse_grpc_max_connections(Some("64")), 64);
+
+    assert_eq!(AppConfig::parse_grpc_max_concurrent_streams(None), 16);
+    assert_eq!(AppConfig::parse_grpc_max_concurrent_streams(Some("0")), 16);
+    assert_eq!(
+        AppConfig::parse_grpc_max_concurrent_streams(Some("99999")),
+        16
+    );
+    assert_eq!(AppConfig::parse_grpc_max_concurrent_streams(Some("8")), 8);
+
+    let mut cfg = AppConfig::from_env();
+    cfg.api_key = None;
+    cfg.allow_unauthenticated_writes = false;
+    assert_eq!(cfg.write_policy(), WritePolicy::DenyAll);
+    cfg.allow_unauthenticated_writes = true;
+    assert_eq!(cfg.write_policy(), WritePolicy::AllowAll);
+    cfg.api_key = Some("secret".into());
+    assert_eq!(cfg.write_policy(), WritePolicy::RequireKey("secret".into()));
 }
 
 #[test]

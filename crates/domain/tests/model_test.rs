@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use jiff::Timestamp;
 use uuid::Uuid;
 
@@ -9,6 +11,7 @@ use domain::{
         DEFAULT_PAGE_LIMIT, DEFAULT_SEARCH_LIMIT, MAX_CONTENT_LEN, MAX_PAGE_LIMIT, MAX_QUERY_LEN,
         MAX_SEARCH_LIMIT, MAX_TITLE_LEN,
     },
+    WritePolicy,
 };
 
 #[test]
@@ -150,4 +153,35 @@ fn constant_time_eq_compares_bytes_accurately() {
     assert!(constant_time_eq(b"secret-key", b"secret-key"));
     assert!(!constant_time_eq(b"secret-key", b"secret-kez"));
     assert!(!constant_time_eq(b"short", b"longer-key"));
+}
+
+#[test]
+fn write_policy_fails_closed_and_prioritizes_api_key() {
+    // Default is DenyAll (fail-closed)
+    assert_eq!(WritePolicy::default(), WritePolicy::DenyAll);
+
+    // No key + no opt-in -> DenyAll (even for any caller)
+    let deny = WritePolicy::from_config(None, false);
+    assert_eq!(deny, WritePolicy::DenyAll);
+    assert!(!deny.is_authorized(None));
+    assert!(!deny.is_authorized(Some("anything")));
+
+    // Empty key + no opt-in -> DenyAll
+    assert_eq!(
+        WritePolicy::from_config(Some(Arc::from("")), false),
+        WritePolicy::DenyAll
+    );
+
+    // No key + explicit opt-in -> AllowAll
+    let allow = WritePolicy::from_config(None, true);
+    assert_eq!(allow, WritePolicy::AllowAll);
+    assert!(allow.is_authorized(None));
+    assert!(allow.is_authorized(Some("ignored")));
+
+    // Non-empty key ALWAYS takes precedence over opt-in flag
+    let require = WritePolicy::from_config(Some(Arc::from("top-secret")), true);
+    assert_eq!(require, WritePolicy::RequireKey(Arc::from("top-secret")));
+    assert!(!require.is_authorized(None));
+    assert!(!require.is_authorized(Some("wrong-key")));
+    assert!(require.is_authorized(Some("top-secret")));
 }

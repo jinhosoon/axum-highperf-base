@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 
-use rust_api::{create_router, run_healthcheck, AppConfig, ItemRepo};
+use rust_api::{create_router, run_healthcheck, AppConfig, ItemRepo, WritePolicy};
 use test_support::fixtures::REAL_ARXIV_PAPERS;
 
 fn test_config(api_key: Option<&str>) -> AppConfig {
@@ -18,9 +18,12 @@ fn test_config(api_key: Option<&str>) -> AppConfig {
         port: 0,
         grpc_host: "127.0.0.1".to_string(),
         grpc_port: None,
+        grpc_max_connections: 32,
+        grpc_max_concurrent_streams: 16,
         initial_corpus_jsonl: None,
         allowed_origins: vec![],
         api_key: api_key.map(Arc::from),
+        allow_unauthenticated_writes: false,
         max_concurrency: 128,
         max_in_memory_items: 50_000,
         request_timeout_secs: 5,
@@ -40,7 +43,11 @@ async fn healthcheck_probe_and_router_work_end_to_end() {
     let mut config = test_config(Some("test-secret-key"));
     config.port = port;
 
-    let app = create_router(ItemRepo::in_memory(), &config);
+    let app = create_router(
+        ItemRepo::in_memory(),
+        &config,
+        WritePolicy::RequireKey(Arc::from("test-secret-key")),
+    );
 
     let ready_res = app
         .clone()
@@ -89,7 +96,11 @@ async fn healthcheck_probe_and_router_work_end_to_end() {
 
 #[tokio::test]
 async fn api_key_auth_enforces_constant_time_check() {
-    let app = create_router(ItemRepo::in_memory(), &test_config(Some("secret-123")));
+    let app = create_router(
+        ItemRepo::in_memory(),
+        &test_config(Some("secret-123")),
+        WritePolicy::RequireKey(Arc::from("secret-123")),
+    );
     let payload = json!({"title": "Auth Test", "content": "Protected write"}).to_string();
 
     // 1. 읽기(GET)는 공개 접근 허용 -> 200
@@ -186,7 +197,7 @@ async fn api_key_auth_enforces_constant_time_check() {
     // 6. 명시적 ALLOWED_ORIGINS 설정 시 해당 Origin CORS 헤더 반환 검증
     let mut cors_cfg = test_config(None);
     cors_cfg.allowed_origins = vec!["https://allowed.example".to_string()];
-    let cors_app = create_router(ItemRepo::in_memory(), &cors_cfg);
+    let cors_app = create_router(ItemRepo::in_memory(), &cors_cfg, WritePolicy::DenyAll);
     let cors_res = cors_app
         .oneshot(
             Request::builder()
@@ -209,7 +220,7 @@ async fn api_key_auth_enforces_constant_time_check() {
 
 #[tokio::test]
 async fn crud_and_bm25_search_pipeline_work_end_to_end() {
-    let app = create_router(ItemRepo::in_memory(), &test_config(None));
+    let app = create_router(ItemRepo::in_memory(), &test_config(None), WritePolicy::AllowAll);
 
     // 1. 빈 제목은 Newtype 검증으로 400 Bad Request
     let bad_res = app
@@ -377,7 +388,7 @@ async fn crud_and_bm25_search_pipeline_work_end_to_end() {
 async fn internal_probe_and_rif_load_shedding_work() {
     // 1. 정상 max_concurrency 환경: API 호출 후 /internal/probe가 200과 RIF/완료 집계를 반환하는지 검증
     let normal_cfg = test_config(None);
-    let app = create_router(ItemRepo::in_memory(), &normal_cfg);
+    let app = create_router(ItemRepo::in_memory(), &normal_cfg, WritePolicy::AllowAll);
 
     let api_res = app
         .clone()
@@ -413,7 +424,11 @@ async fn internal_probe_and_rif_load_shedding_work() {
     // 2. max_concurrency = 0 과부하 상태: /api/items는 503 Load Shedding, /internal/probe와 /health는 계속 200 응답
     let mut saturated_cfg = test_config(None);
     saturated_cfg.max_concurrency = 0;
-    let saturated_app = create_router(ItemRepo::in_memory(), &saturated_cfg);
+    let saturated_app = create_router(
+        ItemRepo::in_memory(),
+        &saturated_cfg,
+        WritePolicy::AllowAll,
+    );
 
     let shed_res = saturated_app
         .clone()
@@ -455,8 +470,43 @@ async fn internal_probe_and_rif_load_shedding_work() {
 }
 
 #[tokio::test]
+async fn write_policy_deny_all_rejects_rest_writes_even_with_empty_key() {
+    let app = create_router(ItemRepo::in_memory(), &test_config(None), WritePolicy::DenyAll);
+    let payload = json!({"title": "Blocked", "content": "Must fail closed"}).to_string();
+
+    for (method, uri) in [
+        ("POST", "/api/items"),
+        ("PUT", "/api/items/00000000-0000-0000-0000-000000000000"),
+        ("DELETE", "/api/items/00000000-0000-0000-0000-000000000000"),
+    ] {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if method != "DELETE" {
+            builder = builder.header("content-type", "application/json");
+        }
+        let body = if method == "DELETE" {
+            Body::empty()
+        } else {
+            Body::from(payload.clone())
+        };
+        let res = app
+            .clone()
+            .oneshot(builder.body(body).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{method} {uri}");
+    }
+
+    // Reads remain open under DenyAll
+    let read_res = app
+        .oneshot(Request::builder().uri("/api/items").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(read_res.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn keyset_pagination_api_validates_cursor_and_traverses_pages() {
-    let app = create_router(ItemRepo::in_memory(), &test_config(None));
+    let app = create_router(ItemRepo::in_memory(), &test_config(None), WritePolicy::AllowAll);
 
     for (title, content) in REAL_ARXIV_PAPERS {
         let res = app

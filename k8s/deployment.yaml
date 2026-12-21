@@ -33,7 +33,12 @@ spec:
               protocol: TCP
           env:
             - name: RUST_LOG
-              value: "rust_api=info,tower_http=info"
+              value: "rust_api=info,grpc_service=info,tower_http=info"
+            - name: API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: rust-api-secrets
+                  key: api-key
           # ── Probe 설정 ──
           livenessProbe:
             httpGet:

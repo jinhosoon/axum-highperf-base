@@ -2,6 +2,8 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use domain::WritePolicy;
+
 /// 애플리케이션 런타임 설정
 #[derive(Debug, Clone)]
 pub struct AppConfig {
@@ -9,9 +11,12 @@ pub struct AppConfig {
     pub port: u16,
     pub grpc_host: String,
     pub grpc_port: Option<u16>,
+    pub grpc_max_connections: usize,
+    pub grpc_max_concurrent_streams: u32,
     pub initial_corpus_jsonl: Option<PathBuf>,
     pub allowed_origins: Vec<String>,
     pub api_key: Option<Arc<str>>,
+    pub allow_unauthenticated_writes: bool,
     pub max_concurrency: usize,
     pub max_in_memory_items: usize,
     pub request_timeout_secs: u64,
@@ -27,6 +32,12 @@ impl AppConfig {
             .unwrap_or(8080);
         let grpc_host = std::env::var("GRPC_HOST").unwrap_or_else(|_| host.clone());
         let grpc_port = Self::parse_optional_port(std::env::var("GRPC_PORT").ok().as_deref());
+        let grpc_max_connections = Self::parse_grpc_max_connections(
+            std::env::var("GRPC_MAX_CONNECTIONS").ok().as_deref(),
+        );
+        let grpc_max_concurrent_streams = Self::parse_grpc_max_concurrent_streams(
+            std::env::var("GRPC_MAX_CONCURRENT_STREAMS").ok().as_deref(),
+        );
         let initial_corpus_jsonl =
             Self::parse_optional_path(std::env::var("INITIAL_CORPUS_JSONL").ok().as_deref());
 
@@ -44,6 +55,11 @@ impl AppConfig {
             .ok()
             .filter(|k| !k.is_empty())
             .map(Arc::from);
+        let allow_unauthenticated_writes = Self::parse_bool_flag(
+            std::env::var("ALLOW_UNAUTHENTICATED_WRITES")
+                .ok()
+                .as_deref(),
+        );
 
         let max_concurrency =
             Self::parse_max_concurrency(std::env::var("MAX_CONCURRENCY").ok().as_deref());
@@ -56,9 +72,12 @@ impl AppConfig {
             port,
             grpc_host,
             grpc_port,
+            grpc_max_connections,
+            grpc_max_concurrent_streams,
             initial_corpus_jsonl,
             allowed_origins,
             api_key,
+            allow_unauthenticated_writes,
             max_concurrency,
             max_in_memory_items,
             request_timeout_secs: 10,
@@ -95,6 +114,27 @@ impl AppConfig {
         raw.map(str::trim)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
+    }
+
+    /// `ALLOW_UNAUTHENTICATED_WRITES` 같은 불리언 opt-in 플래그 파싱 (`"1"` 또는 `"true"`만 허용)
+    pub fn parse_bool_flag(raw: Option<&str>) -> bool {
+        raw.map(str::trim)
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    }
+
+    /// `GRPC_MAX_CONNECTIONS` 파싱 (기본 `32`, 범위 `1..=4096`)
+    pub fn parse_grpc_max_connections(raw: Option<&str>) -> usize {
+        Self::parse_positive_usize_bounded(raw, 32, 4_096)
+    }
+
+    /// `GRPC_MAX_CONCURRENT_STREAMS` 파싱 (기본 `16`, 범위 `1..=1024`)
+    pub fn parse_grpc_max_concurrent_streams(raw: Option<&str>) -> u32 {
+        Self::parse_positive_usize_bounded(raw, 16, 1_024) as u32
+    }
+
+    /// 런타임 설정으로부터 Fail-closed 쓰기 인증 정책 산출 (루프백 예외 없음)
+    pub fn write_policy(&self) -> WritePolicy {
+        WritePolicy::from_config(self.api_key.clone(), self.allow_unauthenticated_writes)
     }
 
     pub fn bind_addr(&self) -> String {

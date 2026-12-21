@@ -1,20 +1,19 @@
 use std::error::Error;
 use std::future::Future;
+use std::time::Duration;
 
-use grpc_service::serve_grpc_with_listener;
+use domain::LoadTracker;
+use grpc_service::{serve_grpc_with_listener, GrpcServerConfig};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 use crate::config::AppConfig;
-use crate::http::create_router;
+use crate::http::create_router_with_tracker;
 use crate::loader::{load_corpus_jsonl, DEFAULT_LOADER_BATCH_SIZE};
 use crate::store::ItemRepo;
 
 /// 단일 프로세스 안에서 REST(`http_listener`)와 선택적 gRPC(`grpc_listener`, A안 `GRPC_PORT` 설정 시)를
-/// **동일한 `ItemRepo`(`SearchEngine`) 인스턴스**로 동시 구동하고, 하나의 `shutdown` 신호로 우아하게 종료합니다.
-///
-/// - `config.initial_corpus_jsonl`이 설정된 경우 서버는 즉시 TCP 수락을 시작(`/health` → `200`, `/ready` → `503 warming_up`)하고,
-///   백그라운드 스트리밍 로더가 적재를 완료하면 `/ready`가 자동으로 `200 ready`로 전환됩니다.
+/// **동일한 `ItemRepo`(`SearchEngine`) · `WritePolicy` · `LoadTracker` 예산**으로 동시 구동합니다.
 pub async fn serve_unified<F>(
     http_listener: TcpListener,
     grpc_listener: Option<TcpListener>,
@@ -41,7 +40,18 @@ where
         });
     }
 
-    let app = create_router(repo.clone(), config);
+    let write_policy = config.write_policy();
+    let max_rif = config
+        .max_concurrency
+        .min(tokio::sync::Semaphore::MAX_PERMITS);
+    let shared_tracker = LoadTracker::new(max_rif);
+
+    let app = create_router_with_tracker(
+        repo.clone(),
+        config,
+        write_policy.clone(),
+        shared_tracker.clone(),
+    );
     tracing::info!("🚀 HTTP server listening on {}", http_listener.local_addr()?);
 
     let (shutdown_tx, shutdown_rx_http) = watch::channel(false);
@@ -62,7 +72,10 @@ where
     match grpc_listener {
         Some(g_listener) => {
             let engine = repo.as_search_engine().clone();
-            let api_key = config.api_key.clone();
+            let mut grpc_cfg = GrpcServerConfig::new(write_policy, shared_tracker);
+            grpc_cfg.request_timeout = Duration::from_secs(config.request_timeout_secs);
+            grpc_cfg.max_connections = config.grpc_max_connections;
+            grpc_cfg.max_concurrent_streams = config.grpc_max_concurrent_streams;
             let grpc_shutdown = async move {
                 if !*shutdown_rx_grpc.borrow() {
                     let _ = shutdown_rx_grpc.changed().await;
@@ -71,7 +84,7 @@ where
 
             let (http_res, grpc_res) = tokio::join!(
                 axum::serve(http_listener, app).with_graceful_shutdown(http_shutdown),
-                serve_grpc_with_listener(g_listener, engine, api_key, grpc_shutdown),
+                serve_grpc_with_listener(g_listener, engine, grpc_cfg, grpc_shutdown),
             );
             http_res?;
             grpc_res?;

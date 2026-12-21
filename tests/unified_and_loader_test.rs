@@ -14,7 +14,7 @@ use rust_api::{
         item_service_client::ItemServiceClient, CreateItemRequest, GetItemRequest,
         SearchItemsRequest,
     },
-    load_corpus_jsonl, serve_unified, AppConfig, ItemRepo,
+    load_corpus_jsonl, serve_unified, AppConfig, ItemRepo, WritePolicy,
 };
 use serde_json::{json, Value};
 use test_support::fixtures::REAL_ARXIV_PAPERS;
@@ -55,14 +55,17 @@ async fn readiness_gate_returns_503_while_warming_up_and_200_after_jsonl_load() 
         port: 0,
         grpc_host: "127.0.0.1".to_string(),
         grpc_port: None,
+        grpc_max_connections: 32,
+        grpc_max_concurrent_streams: 16,
         initial_corpus_jsonl: None,
         allowed_origins: vec![],
         api_key: None,
+        allow_unauthenticated_writes: false,
         max_concurrency: 64,
         max_in_memory_items: 1_000,
         request_timeout_secs: 5,
     };
-    let app = create_router(repo.clone(), &cfg);
+    let app = create_router(repo.clone(), &cfg, WritePolicy::AllowAll);
 
     // 1. 워밍업 중: /health는 200 OK, /ready는 503 warming_up 반환
     let health_res = app
@@ -156,9 +159,12 @@ async fn unified_single_process_shares_search_engine_across_rest_and_grpc() {
         port: http_addr.port(),
         grpc_host: "127.0.0.1".to_string(),
         grpc_port: Some(grpc_addr.port()),
+        grpc_max_connections: 32,
+        grpc_max_concurrent_streams: 16,
         initial_corpus_jsonl: Some(corpus_path.clone()),
         allowed_origins: vec![],
         api_key: Some(Arc::from("unified-secret")),
+        allow_unauthenticated_writes: false,
         max_concurrency: 128,
         max_in_memory_items: 1_000,
         request_timeout_secs: 5,
@@ -216,7 +222,7 @@ async fn unified_single_process_shares_search_engine_across_rest_and_grpc() {
     assert_eq!(rest_item.title, "COVID-19 C++ Unified Dual-Port Paper");
 
     // 3. 반대로 REST를 통해 넣은 문서를 gRPC `GetItem` 및 `SearchItemsStream`에서 즉시 읽는지 검증
-    let router = create_router(watch_repo.clone(), &cfg);
+    let router = create_router(watch_repo.clone(), &cfg, cfg.write_policy());
     let rest_post = router
         .oneshot(
             Request::builder()
@@ -275,5 +281,81 @@ async fn unified_single_process_shares_search_engine_across_rest_and_grpc() {
     tokio::time::timeout(Duration::from_secs(5), server_handle)
         .await
         .expect("unified server should shut down within timeout")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn unified_server_shares_single_load_tracker_across_rest_and_grpc() {
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let grpc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let grpc_addr = grpc_listener.local_addr().unwrap();
+
+    let cfg = AppConfig {
+        host: "127.0.0.1".to_string(),
+        port: http_addr.port(),
+        grpc_host: "127.0.0.1".to_string(),
+        grpc_port: Some(grpc_addr.port()),
+        grpc_max_connections: 32,
+        grpc_max_concurrent_streams: 16,
+        initial_corpus_jsonl: None,
+        allowed_origins: vec![],
+        api_key: None,
+        allow_unauthenticated_writes: true,
+        max_concurrency: 16,
+        max_in_memory_items: 100,
+        request_timeout_secs: 5,
+    };
+
+    let repo = ItemRepo::in_memory_with_max_items(cfg.max_in_memory_items);
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_cfg = cfg.clone();
+    let server_handle = tokio::spawn(async move {
+        serve_unified(http_listener, Some(grpc_listener), repo, &server_cfg, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+        .unwrap();
+    });
+
+    // Send 1 gRPC write and 1 gRPC read, then verify REST /internal/probe reflects both
+    let mut grpc_client = ItemServiceClient::connect(format!("http://{grpc_addr}"))
+        .await
+        .unwrap();
+    let created = grpc_client
+        .create_item(GrpcRequest::new(CreateItemRequest {
+            title: REAL_ARXIV_PAPERS[0].0.to_string(),
+            content: REAL_ARXIV_PAPERS[0].1.to_string(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let _ = grpc_client
+        .get_item(GrpcRequest::new(GetItemRequest { id: created.id }))
+        .await
+        .unwrap();
+
+    // Query /internal/probe over the live unified HTTP listener
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(http_addr).await.unwrap();
+    stream
+        .write_all(
+            format!("GET /internal/probe HTTP/1.1\r\nHost: {http_addr}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).await.unwrap();
+    let body = raw.split("\r\n\r\n").nth(1).unwrap();
+    let snap: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(snap["max_rif"].as_u64().unwrap(), 16);
+    assert_eq!(snap["completed_total"].as_u64().unwrap(), 2);
+    assert_eq!(snap["rif"].as_u64().unwrap(), 0);
+
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), server_handle)
+        .await
+        .unwrap()
         .unwrap();
 }

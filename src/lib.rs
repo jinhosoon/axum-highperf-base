@@ -12,8 +12,9 @@ pub mod telemetry;
 
 pub use cli::run_healthcheck;
 pub use config::AppConfig;
-pub use http::create_router;
-pub use http::probe::{LoadTracker, ProbeSnapshot};
+pub use domain::WritePolicy;
+pub use http::probe::{LoadTracker, ProbeSnapshot, RifGuard};
+pub use http::{create_router, create_router_with_tracker};
 pub use loader::{load_corpus_jsonl, CorpusLoadStats, DEFAULT_LOADER_BATCH_SIZE};
 pub use server::serve_unified;
 pub use store::{InMemoryItemRepository, ItemRepo, SearchEngine};
