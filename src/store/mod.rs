@@ -47,9 +47,47 @@ impl ItemRepo {
         }
     }
 
-    pub async fn health_check(&self) -> Result<(), AppError> {
+    pub fn as_search_engine(&self) -> &SearchEngine {
         match self {
-            Self::Memory(_) => Ok(()),
+            Self::Memory(engine) => engine,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Memory(engine) => engine.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn is_ready(&self) -> bool {
+        match self {
+            Self::Memory(engine) => engine.is_ready(),
+        }
+    }
+
+    pub fn set_ready(&self, ready: bool) {
+        match self {
+            Self::Memory(engine) => engine.set_ready(ready),
+        }
+    }
+
+    pub async fn index_batch(&self, inputs: Vec<CreateItem>) -> Result<usize, AppError> {
+        match self {
+            Self::Memory(engine) => engine.index_batch(inputs).await,
+        }
+    }
+
+    pub async fn health_check(&self) -> Result<(), AppError> {
+        if self.is_ready() {
+            Ok(())
+        } else {
+            Err(AppError::TooManyRequests(
+                "Search engine corpus warm-up in progress".to_string(),
+            ))
         }
     }
 

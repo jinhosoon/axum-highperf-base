@@ -1,0 +1,279 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::{
+    body::Body,
+    http::{Request, StatusCode},
+};
+use http_body_util::BodyExt;
+use rust_api::{
+    create_router,
+    domain::error::AppError,
+    grpc_service::pb::{
+        item_service_client::ItemServiceClient, CreateItemRequest, GetItemRequest,
+        SearchItemsRequest,
+    },
+    load_corpus_jsonl, serve_unified, AppConfig, ItemRepo,
+};
+use serde_json::{json, Value};
+use test_support::fixtures::REAL_ARXIV_PAPERS;
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tonic::Request as GrpcRequest;
+use tower::ServiceExt;
+
+fn temp_jsonl_path(tag: &str) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "rust_api_step1b_{tag}_{}.jsonl",
+        uuid::Uuid::new_v4()
+    ))
+}
+
+fn write_real_arxiv_jsonl(path: &std::path::Path) {
+    let mut out = String::new();
+    for (idx, (title, content)) in REAL_ARXIV_PAPERS.iter().enumerate() {
+        let line = json!({
+            "arxiv_id": format!("0704.000{}", idx + 1),
+            "title": title,
+            "content": content,
+        });
+        out.push_str(&line.to_string());
+        out.push('\n');
+    }
+    out.push_str("   \n"); // empty trailing whitespace line should be skipped cleanly
+    std::fs::write(path, out).unwrap();
+}
+
+#[tokio::test]
+async fn readiness_gate_returns_503_while_warming_up_and_200_after_jsonl_load() {
+    let repo = ItemRepo::in_memory();
+    repo.set_ready(false);
+
+    let cfg = AppConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        grpc_host: "127.0.0.1".to_string(),
+        grpc_port: None,
+        initial_corpus_jsonl: None,
+        allowed_origins: vec![],
+        api_key: None,
+        max_concurrency: 64,
+        max_in_memory_items: 1_000,
+        request_timeout_secs: 5,
+    };
+    let app = create_router(repo.clone(), &cfg);
+
+    // 1. 워밍업 중: /health는 200 OK, /ready는 503 warming_up 반환
+    let health_res = app
+        .clone()
+        .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(health_res.status(), StatusCode::OK);
+
+    let warming_res = app
+        .clone()
+        .oneshot(Request::builder().uri("/ready").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(warming_res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let warming_bytes = warming_res.into_body().collect().await.unwrap().to_bytes();
+    let warming_json: Value = serde_json::from_slice(&warming_bytes).unwrap();
+    assert_eq!(warming_json["status"], "warming_up");
+    assert_eq!(warming_json["indexed_items"], 0);
+
+    // 2. 스트리밍 JSONL 로더 완료 후 /ready -> 200 ready + indexed_items=5
+    let path = temp_jsonl_path("warmup");
+    write_real_arxiv_jsonl(&path);
+    let stats = load_corpus_jsonl(&repo, &path, 2).await.unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    assert_eq!(stats.loaded_docs, 5);
+    assert_eq!(stats.batches, 3);
+    assert!(repo.is_ready());
+
+    let ready_res = app
+        .oneshot(Request::builder().uri("/ready").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(ready_res.status(), StatusCode::OK);
+    let ready_bytes = ready_res.into_body().collect().await.unwrap().to_bytes();
+    let ready_json: Value = serde_json::from_slice(&ready_bytes).unwrap();
+    assert_eq!(ready_json["status"], "ready");
+    assert_eq!(ready_json["indexed_items"], 5);
+}
+
+#[tokio::test]
+async fn load_corpus_jsonl_keeps_ready_false_on_missing_malformed_or_oversized_input() {
+    // 1. 존재하지 않는 파일 -> Internal 에러 & ready=false 유지
+    let repo_missing = ItemRepo::in_memory();
+    let missing_err = load_corpus_jsonl(&repo_missing, "/nonexistent/corpus.jsonl", 10)
+        .await
+        .unwrap_err();
+    assert!(matches!(missing_err, AppError::Internal(_)));
+    assert!(!repo_missing.is_ready());
+
+    // 2. 깨진 JSON 라인 -> BadRequest & ready=false 유지
+    let bad_path = temp_jsonl_path("malformed");
+    std::fs::write(&bad_path, "{not valid json}\n").unwrap();
+    let repo_bad = ItemRepo::in_memory();
+    let bad_err = load_corpus_jsonl(&repo_bad, &bad_path, 10)
+        .await
+        .unwrap_err();
+    let _ = std::fs::remove_file(&bad_path);
+    assert!(matches!(bad_err, AppError::BadRequest(_)));
+    assert!(!repo_bad.is_ready());
+
+    // 3. 비정상 초대형 단일 라인 (> 128 KiB) -> BadRequest OOM 방어 & ready=false 유지
+    let huge_path = temp_jsonl_path("oversized");
+    let huge_line = format!(
+        "{{\"title\":\"t\",\"content\":\"{}\"}}\n",
+        "a".repeat(140 * 1024)
+    );
+    std::fs::write(&huge_path, huge_line).unwrap();
+    let repo_huge = ItemRepo::in_memory();
+    let huge_err = load_corpus_jsonl(&repo_huge, &huge_path, 10)
+        .await
+        .unwrap_err();
+    let _ = std::fs::remove_file(&huge_path);
+    assert!(matches!(huge_err, AppError::BadRequest(_)));
+    assert!(!repo_huge.is_ready());
+}
+
+#[tokio::test]
+async fn unified_single_process_shares_search_engine_across_rest_and_grpc() {
+    let corpus_path = temp_jsonl_path("unified");
+    write_real_arxiv_jsonl(&corpus_path);
+
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let grpc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let grpc_addr = grpc_listener.local_addr().unwrap();
+
+    let cfg = AppConfig {
+        host: "127.0.0.1".to_string(),
+        port: http_addr.port(),
+        grpc_host: "127.0.0.1".to_string(),
+        grpc_port: Some(grpc_addr.port()),
+        initial_corpus_jsonl: Some(corpus_path.clone()),
+        allowed_origins: vec![],
+        api_key: Some(Arc::from("unified-secret")),
+        max_concurrency: 128,
+        max_in_memory_items: 1_000,
+        request_timeout_secs: 5,
+    };
+
+    let repo = ItemRepo::in_memory_with_max_items(cfg.max_in_memory_items);
+    // Pre-arm warm-up gate before spawning so polling never sees the default pre-spawn `true`
+    repo.set_ready(false);
+    let watch_repo = repo.clone();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+
+    let server_cfg = cfg.clone();
+    let server_handle = tokio::spawn(async move {
+        serve_unified(http_listener, Some(grpc_listener), repo, &server_cfg, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+        .unwrap();
+    });
+
+    // Wait for background JSONL warm-up to flip readiness gate
+    for _ in 0..100 {
+        if watch_repo.is_ready() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = std::fs::remove_file(&corpus_path);
+    assert!(watch_repo.is_ready());
+    assert_eq!(watch_repo.len(), 5);
+
+    // 1. gRPC 클라이언트로 새 논문 생성 (`API_KEY` 인증 포함)
+    let mut grpc_client = ItemServiceClient::connect(format!("http://{grpc_addr}"))
+        .await
+        .unwrap();
+    let mut create_req = GrpcRequest::new(CreateItemRequest {
+        title: "COVID-19 C++ Unified Dual-Port Paper".to_string(),
+        content: "Shared in-memory SearchEngine across Axum REST and Tonic gRPC".to_string(),
+    });
+    create_req
+        .metadata_mut()
+        .insert("x-api-key", "unified-secret".parse().unwrap());
+    let created_via_grpc = grpc_client
+        .create_item(create_req)
+        .await
+        .unwrap()
+        .into_inner();
+
+    // 2. 동일 프로세스의 REST 라우터(또는 공유 repo)에서 방금 gRPC로 넣은 문서가 즉시 조회·BM25 검색되는지 검증
+    let rest_item = watch_repo
+        .find_by_id(uuid::Uuid::parse_str(&created_via_grpc.id).unwrap())
+        .await
+        .unwrap()
+        .expect("item written via gRPC must exist in shared REST repository");
+    assert_eq!(rest_item.title, "COVID-19 C++ Unified Dual-Port Paper");
+
+    // 3. 반대로 REST를 통해 넣은 문서를 gRPC `GetItem` 및 `SearchItemsStream`에서 즉시 읽는지 검증
+    let router = create_router(watch_repo.clone(), &cfg);
+    let rest_post = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/items")
+                .header("content-type", "application/json")
+                .header("x-api-key", "unified-secret")
+                .body(Body::from(
+                    json!({
+                        "title": "Quark-Antiquark Energies via REST",
+                        "content": " immediately visible to gRPC SearchItemsStream "
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rest_post.status(), StatusCode::CREATED);
+    let rest_created_bytes = rest_post.into_body().collect().await.unwrap().to_bytes();
+    let rest_created_json: Value = serde_json::from_slice(&rest_created_bytes).unwrap();
+    let rest_created_id = rest_created_json["id"].as_str().unwrap().to_string();
+
+    let fetched_via_grpc = grpc_client
+        .get_item(GrpcRequest::new(GetItemRequest {
+            id: rest_created_id.clone(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(fetched_via_grpc.title, "Quark-Antiquark Energies via REST");
+
+    let mut stream = grpc_client
+        .search_items_stream(GrpcRequest::new(SearchItemsRequest {
+            query: "antiquark energy".to_string(),
+            limit: 5,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut streamed_ids = Vec::new();
+    while let Some(hit) = stream.message().await.unwrap() {
+        streamed_ids.push(hit.item.unwrap().id);
+    }
+    assert!(
+        streamed_ids.contains(&rest_created_id),
+        "gRPC stream must see REST-created document as well as JSONL corpus"
+    );
+    assert!(
+        streamed_ids.len() >= 2,
+        "expected both REST doc and 0704.0001 diphoton paper to match 'antiquark energy'"
+    );
+
+    // 4. 단일 shutdown 시그널로 REST + gRPC 모두 우아하게 종료되는지 검증
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), server_handle)
+        .await
+        .expect("unified server should shut down within timeout")
+        .unwrap();
+}

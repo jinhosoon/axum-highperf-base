@@ -3,6 +3,10 @@
 # ──────────────────────────────────────────────
 FROM rust:1-slim AS builder
 
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends protobuf-compiler && \
+    rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
 
 # 의존성 캐싱: 워크스페이스 Cargo.toml/lock만 먼저 복사하여 레이어 캐시 활용
@@ -10,6 +14,8 @@ COPY Cargo.toml Cargo.lock* ./
 COPY crates/domain/Cargo.toml ./crates/domain/Cargo.toml
 COPY crates/search-core/Cargo.toml ./crates/search-core/Cargo.toml
 COPY crates/grpc-service/Cargo.toml ./crates/grpc-service/Cargo.toml
+COPY crates/grpc-service/build.rs ./crates/grpc-service/build.rs
+COPY crates/grpc-service/proto ./crates/grpc-service/proto
 COPY crates/test-support/Cargo.toml ./crates/test-support/Cargo.toml
 RUN mkdir -p src crates/domain/src crates/search-core/src crates/search-core/benches crates/grpc-service/src crates/test-support/src && \
     echo "" > src/lib.rs && \
@@ -21,13 +27,14 @@ RUN mkdir -p src crates/domain/src crates/search-core/src crates/search-core/ben
     echo "fn main() {}" > crates/grpc-service/src/main.rs && \
     echo "" > crates/test-support/src/lib.rs && \
     cargo build --release -p rust-api && \
-    rm -rf src crates/domain/src crates/search-core/src
+    rm -rf src crates/domain/src crates/search-core/src crates/grpc-service/src
 
 # 실제 소스 복사 후 빌드
 COPY crates/domain/src ./crates/domain/src
 COPY crates/search-core/src ./crates/search-core/src
+COPY crates/grpc-service/src ./crates/grpc-service/src
 COPY src ./src
-RUN touch crates/domain/src/lib.rs crates/search-core/src/lib.rs src/lib.rs src/main.rs && cargo build --release -p rust-api
+RUN touch crates/domain/src/lib.rs crates/search-core/src/lib.rs crates/grpc-service/src/lib.rs src/lib.rs src/main.rs && cargo build --release -p rust-api
 
 # ──────────────────────────────────────────────
 # Stage 2: Runtime (경량 + 보안)

@@ -126,3 +126,36 @@ async fn cancelled_update_preserves_original_item_and_index() {
         .unwrap()
         .is_empty());
 }
+
+#[tokio::test]
+async fn cancelled_index_batch_does_not_leak_count_or_partial_items() {
+    let repo = InMemoryItemRepository::new();
+    let idx_guard = repo.index.write().await;
+
+    {
+        let fut = repo.index_batch(vec![
+            CreateItem {
+                title: "Batch Paper 1".to_string(),
+                content: "Quantum chromodynamics".to_string(),
+            },
+            CreateItem {
+                title: "Batch Paper 2".to_string(),
+                content: "Sparse graphs".to_string(),
+            },
+        ]);
+        tokio::pin!(fut);
+        tokio::select! {
+            biased;
+            res = &mut fut => panic!("index_batch unexpectedly completed while index locked: {res:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+    }
+    drop(idx_guard);
+
+    assert_eq!(repo.len(), 0);
+    assert!(repo
+        .search(SearchQuery::try_new("quantum", Some(5)).unwrap())
+        .await
+        .unwrap()
+        .is_empty());
+}

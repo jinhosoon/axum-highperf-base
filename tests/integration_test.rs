@@ -16,6 +16,9 @@ fn test_config(api_key: Option<&str>) -> AppConfig {
     AppConfig {
         host: "127.0.0.1".to_string(),
         port: 0,
+        grpc_host: "127.0.0.1".to_string(),
+        grpc_port: None,
+        initial_corpus_jsonl: None,
         allowed_origins: vec![],
         api_key: api_key.map(Arc::from),
         max_concurrency: 128,

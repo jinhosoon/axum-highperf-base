@@ -1,3 +1,5 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// 애플리케이션 런타임 설정
@@ -5,6 +7,9 @@ use std::sync::Arc;
 pub struct AppConfig {
     pub host: String,
     pub port: u16,
+    pub grpc_host: String,
+    pub grpc_port: Option<u16>,
+    pub initial_corpus_jsonl: Option<PathBuf>,
     pub allowed_origins: Vec<String>,
     pub api_key: Option<Arc<str>>,
     pub max_concurrency: usize,
@@ -20,6 +25,10 @@ impl AppConfig {
             .ok()
             .and_then(|p| p.parse().ok())
             .unwrap_or(8080);
+        let grpc_host = std::env::var("GRPC_HOST").unwrap_or_else(|_| host.clone());
+        let grpc_port = Self::parse_optional_port(std::env::var("GRPC_PORT").ok().as_deref());
+        let initial_corpus_jsonl =
+            Self::parse_optional_path(std::env::var("INITIAL_CORPUS_JSONL").ok().as_deref());
 
         let allowed_origins = std::env::var("ALLOWED_ORIGINS")
             .ok()
@@ -45,6 +54,9 @@ impl AppConfig {
         Self {
             host,
             port,
+            grpc_host,
+            grpc_port,
+            initial_corpus_jsonl,
             allowed_origins,
             api_key,
             max_concurrency,
@@ -70,7 +82,27 @@ impl AppConfig {
         Self::parse_positive_usize_bounded(raw, 50_000, usize::MAX)
     }
 
+    /// 선택적 포트(`GRPC_PORT`) 파싱 — 미설정·빈 문자열·`"0"`이면 비활성화(`None`)
+    pub fn parse_optional_port(raw: Option<&str>) -> Option<u16> {
+        raw.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|v| v.parse::<u16>().ok())
+            .filter(|&port| port > 0)
+    }
+
+    /// 선택적 파일 경로(`INITIAL_CORPUS_JSONL`) 파싱
+    pub fn parse_optional_path(raw: Option<&str>) -> Option<PathBuf> {
+        raw.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    }
+
     pub fn bind_addr(&self) -> String {
         format!("{}:{}", self.host, self.port)
+    }
+
+    pub fn grpc_socket_addr(&self) -> Option<Result<SocketAddr, std::net::AddrParseError>> {
+        self.grpc_port
+            .map(|port| format!("{}:{port}", self.grpc_host).parse())
     }
 }

@@ -23,13 +23,13 @@ CI/CD: Developer → GitHub → GitHub Actions (RustSec + cargo test --workspace
 | 크레이트 / 바이너리 | 역할 | 프로토콜 / 포트 |
 |---|---|---|
 | `domain` (`crates/domain/`) | 외부 웹/DB 의존성 없는 순수 도메인 (`Item`, Newtype, `PageCursor`/`ItemPage`, `AppError`, `ItemRepository` Port, `constant_time_eq`) | Library Crate |
-| `search-core` (`crates/search-core/`) | 웹(Axum)·gRPC·OpenSearch·DB 의존성 **0%** 순수 Rust 검색 엔진 코어 (`Arc<Item>` 64-Shard `RwLock`, 밀집 `u32` Okapi BM25 Top-K, `BTreeSet` Keyset, `criterion` 벤치) | Library Crate |
-| `rust-api` (`src/`) | HTTP REST 검색 게이트웨이 (`ItemRepo` 래퍼, CAS RIF Backpressure, `/health`, `/ready`, `/internal/probe`) | HTTP/1.1 (`PORT=8080`) |
-| `grpc-service` (`crates/grpc-service/`) | `domain` + `search-core` 직접 의존 `tonic` 0.14 gRPC 서버 (`Create/Get/Delete`, `SearchItemsStream`, `TCP_NODELAY`) | HTTP/2 gRPC (`GRPC_PORT=50051`) |
+| `search-core` (`crates/search-core/`) | 웹(Axum)·gRPC·OpenSearch·DB 의존성 **0%** 순수 Rust 검색 엔진 코어 (`Arc<Item>` 64-Shard `RwLock`, 과학 논문 분석기, 밀집 `u32` Okapi BM25 Top-K, `BTreeSet` Keyset, 배치 색인, `criterion` 벤치) | Library Crate |
+| `rust-api` (`src/`) | **단일 프로세스 통합 서버** (REST + 선택적 `GRPC_PORT` gRPC 동일 `SearchEngine` 공유, JSONL 스트리밍 로더 + `/ready` 워밍업 게이트, CAS RIF Backpressure) | HTTP/1.1 (`PORT=8080`) + HTTP/2 gRPC (`GRPC_PORT`) |
+| `grpc-service` (`crates/grpc-service/`) | `domain` + `search-core` 직접 의존 `tonic` 0.14 gRPC 어댑터 (`rust-api` 내장 통합 또는 단독 바이너리 실행 지원, `TCP_NODELAY`) | Library + Binary (`50051`) |
 
 > **관련 아카이브**: PostgreSQL 16 (`PgBouncer`) vs MySQL 8.4 InnoDB 10만 건 벤치마크 및 `sqlx` 어댑터 실험은 별도 저장소 [jinhosoon/rdb-benchmark-lab](https://github.com/jinhosoon/rdb-benchmark-lab)로 분리했습니다. 이 저장소는 외부 DB 의존성 없는 **독립 실행형 Rust 검색 엔진 코어**에 집중합니다.
 >
-> **프로세스 상태 안내**: 독립 `crates/search-core` 추출은 완료(Step 1-A)되었습니다. 다만 현재 `rust-api`(`:8080`)와 `grpc-service`(`:50051`)는 아직 각각 독립된 프로세스 인메모리 인덱스로 구동됩니다(재시작 시 휘발). 단일 프로세스 듀얼 포트(REST+gRPC 인덱스 공유) 통합은 아래 로드맵 Step 1-B에서 진행됩니다.
+> **단일 프로세스 듀얼 포트 & 코퍼스 워밍업 (Step 1-B)**: `rust-api` 실행 시 `GRPC_PORT=50051`을 함께 설정하면 단일 프로세스 안에서 REST(`:8080`)와 gRPC(`:50051`)가 **동일한 `SearchEngine` 인메모리 인덱스**를 공유합니다. 또한 `INITIAL_CORPUS_JSONL` 지정 시 백그라운드 스트리밍 적재가 끝날 때까지 `/health`는 `200`, `/ready`는 `503 warming_up`을 반환하다가 적재 완료 즉시 `200 ready`로 전환됩니다.
 
 ## 기술 스택
 
@@ -58,9 +58,23 @@ Arch Linux 환경에서 `release` 프로파일(`opt-level = 3`, `lto = true`, `c
 | **고동시성 R/W (32 tasks, 80% R / 20% W)** | 단일 `RwLock<HashMap>`: `3,400,395 ops/sec` | **64-Shard `RwLock`**: **`15,055,618 ops/sec`** | **4.43x higher throughput** |
 | **HTTP Router E2E (`GET /health`)** | — | **`463,319.2 RPS`** | `p50=2.0 µs`, `p99=2.3 µs` |
 | **HTTP Router E2E (`GET /api/items/search`)** | — | **`5,853.1 RPS`** (10,000건 대상) | `p50=169.9 µs`, `p99=180.3 µs` |
-| **릴리스 바이너리 크기** | — | **`2.0 MB`** (`target/release/rust-api`) | LTO + `strip = true` |
+| **릴리스 바이너리 크기** | `2.0 MB` (REST 단독) | **`3.43 MB`** (REST + Tonic gRPC 통합 단일 바이너리) | LTO + `strip = true` |
 
 ![Benchmark Result](docs/images/benchmark-result.png)
+
+### 200,000건 실제 arXiv 논문(`arxiv-200k.jsonl`, 186 MB) 단일 프로세스 실측 (Step 1-B)
+
+> **측정 환경 & 한계 선제 명시**: `6-core / 15.5 GiB` 단일 호스트 Co-located (`fortio 1.77` `-c 16 -qps 0 -t 10s` 3회 중앙값 + 통합 `rust-api` REST `:18082` & gRPC `:50052` 동시 리스닝). `InvertedIndex`는 단일 `RwLock` 구조이므로 읽기 위주 워크로드에서는 초고속이지만, 20만 건 규모에서 고빈도 동시 쓰기(Write)가 섞이면 쓰기 락 경합이 발생할 수 있습니다.
+
+- **스트리밍 기동 적재 (`INITIAL_CORPUS_JSONL`)**: `/health` **`3.8 ms`** 즉시 기동 (`/ready` `503 warming_up` 확인) → **200,000건 적재 완료 `7.09 s` (`28,208.7 docs/sec`)** → `/ready` `200 ready` 자동 개방
+- **프로세스 메모리 (`VmRSS` / `VmHWM`)**: 20만 건 색인 직후 **`389.15 MB`**, 360만+ 요청 부하 테스트 직후 **`396.71 MB`** (`128 KiB` 라인 상한 `BufReader` 스트리밍으로 파일 전체 버퍼링 스파이크 `0`)
+
+| 200,000건 arXiv 워크로드 (`fortio`, `-c 16`, 3-run 중앙값) | 지속 처리량 (QPS) | `p50` 지연 | `p95` 지연 | `p99` 지연 | `HTTP 200` 성공률 |
+|---|---|---|---|---|---|
+| **고빈도 단일어 BM25** (`q=quantum`, `limit=10`) | **`20,591.2 QPS`** | `0.69 ms` | `1.77 ms` | **`1.98 ms`** | `100.0%` (`0` errors) |
+| **다중어 + 불용어 제거 BM25** (`q=neural networks and learning`) | **`14,575.2 QPS`** | `1.12 ms` | `1.96 ms` | **`2.66 ms`** | `100.0%` (`0` errors) |
+| **학술 복합어 + 어간 정규화 BM25** (`q=quark-antiquark energies`) | **`4,351.1 QPS`** | `3.52 ms` | `5.91 ms` | **`7.08 ms`** | `100.0%` (`0` errors) |
+| **20만 건 Keyset 첫 페이지** (`GET /api/items?limit=20`) | **`81,146.0 QPS`** | `0.52 ms` | `0.95 ms` | **`0.99 ms`** | `100.0%` (`0` errors) |
 
 ---
 
@@ -79,11 +93,14 @@ cargo bench --workspace --no-run
 # search-core 마이크로 벤치마크 실행 (criterion)
 cargo bench -p search-core
 
-# REST 검색 서버 실행 (http://0.0.0.0:8080)
+# REST 단독 실행 (http://0.0.0.0:8080)
 cargo run --release -p rust-api
 
-# gRPC 스트리밍 서버 실행 (0.0.0.0:50051)
-cargo run --release -p grpc-service
+# 단일 프로세스 통합 실행 (REST :8080 + gRPC :50051 동일 SearchEngine 공유)
+GRPC_PORT=50051 cargo run --release -p rust-api
+
+# (선택) 초기 JSONL 논문 코퍼스 스트리밍 적재 + /ready 워밍업 게이트 활성화
+MAX_IN_MEMORY_ITEMS=250000 INITIAL_CORPUS_JSONL=local-labs/datasets/arxiv-200k.jsonl GRPC_PORT=50051 cargo run --release -p rust-api
 ```
 
 ### Nix Flakes 재현 가능 빌드/개발 환경
@@ -113,7 +130,7 @@ docker run -p 8080:8080 rust-api
 | Method | Endpoint | 설명 | 인증 (`API_KEY` 설정 시) |
 |---|---|---|---|
 | `GET` | `/health` | **Liveness Probe** (프로세스/HTTP 생존 확인) | 불필요 |
-| `GET` | `/ready` | **Readiness Probe** (인메모리 검색 엔진 준비 상태 응답 — 현재 항상 HTTP `200` `"ready"` 반환; 향후 스냅샷/인덱스 워밍업 게이트로 확장) | 불필요 |
+| `GET` | `/ready` | **Readiness Probe** (`INITIAL_CORPUS_JSONL` 적재 중에는 HTTP `503` `"warming_up"`, 준비 완료 후 HTTP `200` `"ready"` + `indexed_items` 반환) | 불필요 |
 | `GET` | `/internal/probe` | 현재 인플라이트 부하 스냅샷 (`rif`, `max_rif`, `latency_ema_us`, `completed_total`, `shed_total`) | 불필요 |
 | `GET` | `/api/items?limit=<n>&cursor=<c>` | **Keyset(Cursor) 페이징 조회** (`(created_at DESC, id DESC)`, `limit`: 1~100, 기본 20 → `ItemPage`) | 불필요 |
 | `GET` | `/api/items/search?q=<keyword>&limit=<n>` | **역색인 + Okapi BM25 랭킹 검색** (`limit`: 1~100, 기본 10) | 불필요 |
@@ -139,8 +156,10 @@ docker run -p 8080:8080 rust-api
 | `rust-api` | `ALLOWED_ORIGINS` | *(미설정 시 로컬 기본 오리진)* | 허용할 CORS Origin 목록 (쉼표 구분) |
 | `rust-api` / `grpc-service` | `API_KEY` | *(미설정 시 비활성화)* | REST(`POST`/`PUT`/`DELETE`) 및 gRPC(`CreateItem`/`DeleteItem`) 쓰기 보호용 API 키 |
 | `rust-api` | `MAX_CONCURRENCY` | `1024` | RIF 백프레셔 / `503` Load Shedding 임계치 (`Semaphore::MAX_PERMITS` 상한 검증) |
-| `rust-api` | `MAX_IN_MEMORY_ITEMS` | `50000` | 검색 엔진 최대 저장 항목 수 |
-| `grpc-service` | `GRPC_HOST` / `GRPC_PORT` | `0.0.0.0` / `50051` | gRPC 서버 바인딩 호스트 및 포트 |
+| `rust-api` | `MAX_IN_MEMORY_ITEMS` | `50000` | 검색 엔진 최대 저장 항목 수 (20만 건 적재 시 `250000` 등 지정) |
+| `rust-api` | `INITIAL_CORPUS_JSONL` | *(미설정 시 비활성화)* | 기동 시 백그라운드 스트리밍 적재할 JSONL(`{"title","content"}`) 경로 (완료 전 `/ready` `503` 게이트 작동) |
+| `rust-api` | `GRPC_HOST` / `GRPC_PORT` | `HOST` / *(미설정 시 비활성화)* | `GRPC_PORT`(예: `50051`) 설정 시 단일 프로세스 안에서 동일 인덱스를 공유하는 gRPC 리스너 동시 기동 |
+| `grpc-service` (단독 바이너리) | `GRPC_HOST` / `GRPC_PORT` | `0.0.0.0` / `50051` | 단독 gRPC 서버 실행 시 바인딩 호스트 및 포트 |
 
 > **참고**: 외부 RDB 어댑터 분리 이후 `DATABASE_URL`이 설정되어 있으면 무시되며, 기동 시 인메모리 휘발 저장임을 알리는 `WARN` 로그가 출력됩니다.
 
@@ -169,9 +188,11 @@ curl http://localhost:8080/internal/probe
 > 타입 주도 도메인 설계(Newtype · `thiserror`), 제네릭 전염 없는 닫힌 `enum ItemRepo` 정적 디스패치, Tower 미들웨어 구성(Composition)을 코어로 두고 `grpc-service`는 `rust-api`를 거치지 않고 `domain`과 `search-core`에 직접 의존합니다.
 
 ```text
-├── src/                                # [HTTP Adapter (`rust-api`)]
-│   ├── main.rs                         # 엔트리포인트: 로깅, DI 조립, Axum HTTP 서버
-│   ├── lib.rs                          # 라이브러리 모듈 & `domain` 재노출
+├── src/                                # [Unified REST + optional gRPC Server (`rust-api`)]
+│   ├── main.rs                         # 엔트리포인트: 로깅, DI 조립, REST + 선택적 gRPC 리스너 바인딩
+│   ├── lib.rs                          # 라이브러리 모듈 & `domain` / `search_core` / `grpc_service` 재노출
+│   ├── server.rs                       # 단일 프로세스 듀얼 포트 구동 & 단일 Graceful Shutdown 브로드캐스트
+│   ├── loader.rs                       # 백그라운드 JSONL 스트리밍 코퍼스 로더 (`128 KiB` 라인 상한 + `/ready` 게이트)
 │   ├── config.rs                       # 환경변수 1회 로드 및 범위 검증
 │   ├── telemetry.rs                    # 구조화 로깅 초기화 & SIGTERM/Ctrl+C Graceful Shutdown
 │   ├── cli.rs                          # 컨테이너 자체 TCP 헬스체크 프로브 (`--healthcheck`)
@@ -193,7 +214,9 @@ curl http://localhost:8080/internal/probe
 │   │   │   └── port.rs                 # ItemRepository 저장소 계약
 │   │   └── tests/                      # 도메인 모델·페이지 커서·인증 유틸 테스트
 │   ├── search-core/                    # [Pure Search Engine] 웹/gRPC/OpenSearch/DB 의존성 Zero
-│   │   ├── src/lib.rs                  # SearchEngine (64-Shard RwLock + 밀집 u32 BM25 Top-K + Keyset)
+│   │   ├── src/
+│   │   │   ├── lib.rs                  # SearchEngine (64-Shard RwLock + 밀집 u32 BM25 Top-K + Keyset + index_batch)
+│   │   │   └── analyzer.rs             # 과학 논문 특화 토크나이저 (ASCII Fast-Path, 복합어/기호 보존, 불용어/어간 정규화)
 │   │   ├── benches/bm25_bench.rs       # criterion 마이크로 벤치마크 (REAL_ARXIV_PAPERS 기준)
 │   │   └── tests/                      # CRUD/BM25/Keyset 통합 테스트 & internal/cancel_safety.rs
 │   ├── grpc-service/                   # [gRPC Adapter] domain + search-core 직접 의존 tonic 서버
@@ -227,7 +250,7 @@ curl http://localhost:8080/internal/probe
 ### 단계별 진행 로드맵
 - **[완료] Foundation (PR #11)**: 외부 RDB 코드를 [rdb-benchmark-lab](https://github.com/jinhosoon/rdb-benchmark-lab)으로 분리, 순수 Rust 역색인 + Okapi BM25 Top-K 엔진(`6,330 QPS`, `p99 170 µs`), `Arc<Item>` 64-Shard `RwLock`, Keyset 커서 페이징, Lock-free CAS RIF `503` 백프레셔, REST/gRPC 상수 시간 `API_KEY` 인증, `2.0 MB` 컨테이너 · Nix Flake · Argo CD + K8s HPA(`2 → 6` Pod 무중단 증설) 실측 검증
 - **[완료] Step 1-A — `crates/search-core` 독립 & 마이크로 벤치마크**: `SearchEngine`을 독립 순수 라이브러리 크레이트(`crates/search-core`)로 추출, `domain::constant_time_eq` 이동으로 `grpc-service → rust-api` 역의존 제거, `criterion` 벤치마크(`benches/bm25_bench.rs`) 및 CI `pull_request` / `clippy` / `cargo bench --no-run` 게이트 추가
-- **[예정] Step 1-B — 단일 프로세스 통합 & 과학 논문 분석기 고도화**: 단일 프로세스 듀얼 포트(REST+gRPC 인덱스 공유), 과학 논문 토크나이저(약어/기호 보존, 불용어/어간), `arxiv-200k.jsonl` 기동 로더 및 `/ready` 워밍업 게이트 + E2E `fortio`/Flamegraph 실측
+- **[완료] Step 1-B — 단일 프로세스 통합 & 과학 논문 분석기 & 200k 로더**: 단일 프로세스 듀얼 포트(`GRPC_PORT` 설정 시 REST+gRPC 동일 `SearchEngine` 공유 및 단일 Graceful Shutdown), 과학 논문 분석기(`COVID-19`, `quark-antiquark`, `C++`, 영문 불용어 74종 제거 및 경량 어간 정규화, ASCII 스택 Fast-Path), `arxiv-200k.jsonl` 백그라운드 스트리밍 로더(`28,208 docs/s`, `RSS 389 MB`) 및 `/ready` 워밍업 게이트(`503 → 200`) + 20만 건 `fortio` 3-run 실측(`q=quantum` `20,591 QPS`, `p99 1.98 ms`)
 - **[예정] Step 2 — `crates/opensearch-pipeline` (독립 설계)**: OpenSearch 과학 논문 전용 Custom Analyzer·매핑 튜닝, 20만 건 `arxiv-200k.jsonl` 비동기 스트리밍 `_bulk` 색인 파이프라인(메모리·처리량 프로파일링), LM 근거 탐색용 Hybrid Search(BM25 + Vector k-NN / RRF) 및 `search-core` vs `OpenSearch` 실측 비교
 
 ## 보안 설계

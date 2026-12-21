@@ -39,6 +39,35 @@ fn parse_max_in_memory_items_handles_bounds() {
 }
 
 #[test]
+fn parse_optional_port_and_path_handle_empty_zero_and_valid_inputs() {
+    assert_eq!(AppConfig::parse_optional_port(None), None);
+    assert_eq!(AppConfig::parse_optional_port(Some("")), None);
+    assert_eq!(AppConfig::parse_optional_port(Some("   ")), None);
+    assert_eq!(AppConfig::parse_optional_port(Some("0")), None);
+    assert_eq!(AppConfig::parse_optional_port(Some("invalid")), None);
+    assert_eq!(AppConfig::parse_optional_port(Some(" 50051 ")), Some(50051));
+
+    assert_eq!(AppConfig::parse_optional_path(None), None);
+    assert_eq!(AppConfig::parse_optional_path(Some("  ")), None);
+    assert_eq!(
+        AppConfig::parse_optional_path(Some(" local-labs/datasets/arxiv-200k.jsonl "))
+            .unwrap()
+            .to_str(),
+        Some("local-labs/datasets/arxiv-200k.jsonl")
+    );
+
+    let mut cfg = AppConfig::from_env();
+    cfg.grpc_host = "127.0.0.1".to_string();
+    cfg.grpc_port = Some(50051);
+    assert_eq!(
+        cfg.grpc_socket_addr().unwrap().unwrap().to_string(),
+        "127.0.0.1:50051"
+    );
+    cfg.grpc_port = None;
+    assert!(cfg.grpc_socket_addr().is_none());
+}
+
+#[test]
 fn rif_guard_releases_on_drop_and_updates_ema() {
     let tracker = LoadTracker::new(4);
     assert_eq!(tracker.snapshot().rif, 0);

@@ -246,3 +246,102 @@ async fn search_engine_covers_capacity_missing_ids_and_empty_queries() {
         .unwrap()
         .is_empty());
 }
+
+#[tokio::test]
+async fn scientific_analyzer_preserves_compounds_tech_symbols_stopwords_and_stems() {
+    let tokens = search_core::tokenize(
+        "COVID-19 and C++ / C# quark-antiquark quantum_field energies graphs running hopping subprocesses",
+    );
+    assert!(tokens.contains(&"covid-19".to_string()));
+    assert!(tokens.contains(&"covid".to_string()));
+    assert!(tokens.contains(&"19".to_string()));
+    assert!(tokens.contains(&"c++".to_string()));
+    assert!(tokens.contains(&"c#".to_string()));
+    assert!(tokens.contains(&"quark-antiquark".to_string()));
+    assert!(tokens.contains(&"quark".to_string()));
+    assert!(tokens.contains(&"antiquark".to_string()));
+    assert!(tokens.contains(&"quantum_field".to_string()));
+    assert!(tokens.contains(&"quantum".to_string()));
+    assert!(!tokens.contains(&"and".to_string()));
+    assert!(search_core::is_english_stopword("which"));
+    assert!(!search_core::is_english_stopword("quantum"));
+
+    // Plural/stem equivalence (`energies` <-> `energy`, `graphs` <-> `graph`, `subprocesses` <-> `subprocess`)
+    let engine = SearchEngine::new();
+    let paper = engine
+        .create(CreateItem {
+            title: "COVID-19 and C++ quark-antiquark simulations at LHC energies".to_string(),
+            content: "Sparse graphs and gluon subprocesses hopped and running in quantum_field theory".to_string(),
+        })
+        .await
+        .unwrap();
+
+    for query_str in [
+        "COVID-19",
+        "covid",
+        "C++",
+        "quark-antiquark",
+        "antiquark",
+        "energy",
+        "graph",
+        "subprocess",
+        "hop",
+        "run",
+        "theories",
+    ] {
+        let hits = engine
+            .search(SearchQuery::try_new(query_str, Some(5)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1, "expected match for query '{query_str}'");
+        assert_eq!(hits[0].item.id, paper.id);
+    }
+
+    // Pure stopword query yields 0 terms -> empty result without error
+    let stop_hits = engine
+        .search(SearchQuery::try_new("the and which between", Some(5)).unwrap())
+        .await
+        .unwrap();
+    assert!(stop_hits.is_empty());
+}
+
+#[tokio::test]
+async fn index_batch_and_readiness_gate_enforce_bounds_and_atomicity() {
+    let engine = SearchEngine::with_max_items(6);
+    assert_eq!(engine.max_items(), 6);
+    assert!(engine.is_ready());
+
+    engine.set_ready(false);
+    assert!(!engine.is_ready());
+
+    assert_eq!(engine.index_batch(Vec::new()).await.unwrap(), 0);
+
+    let batch: Vec<CreateItem> = REAL_ARXIV_PAPERS
+        .iter()
+        .map(|(t, c)| CreateItem {
+            title: (*t).to_string(),
+            content: (*c).to_string(),
+        })
+        .collect();
+    let inserted = engine.index_batch(batch).await.unwrap();
+    assert_eq!(inserted, 5);
+    assert_eq!(engine.len(), 5);
+
+    // Exceeding remaining capacity (5 + 2 > 6) must reject the whole batch without partial insert
+    let overflow_batch = vec![
+        CreateItem {
+            title: REAL_ARXIV_PAPERS[0].0.to_string(),
+            content: REAL_ARXIV_PAPERS[0].1.to_string(),
+        },
+        CreateItem {
+            title: REAL_ARXIV_PAPERS[1].0.to_string(),
+            content: REAL_ARXIV_PAPERS[1].1.to_string(),
+        },
+    ];
+    let err = engine.index_batch(overflow_batch).await.unwrap_err();
+    assert!(matches!(err, AppError::TooManyRequests(_)));
+    assert_eq!(engine.len(), 5);
+
+    engine.set_ready(true);
+    assert!(engine.is_ready());
+}

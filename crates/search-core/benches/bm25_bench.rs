@@ -54,6 +54,23 @@ fn bench_indexing(c: &mut Criterion) {
             })
         });
     });
+
+    c.bench_function("index_batch_real_arxiv_papers", |b| {
+        b.iter(|| {
+            rt.block_on(async {
+                let engine = SearchEngine::new();
+                let batch: Vec<CreateItem> = REAL_ARXIV_PAPERS
+                    .iter()
+                    .map(|(title, content)| CreateItem {
+                        title: (*title).to_string(),
+                        content: (*content).to_string(),
+                    })
+                    .collect();
+                let n = engine.index_batch(batch).await.expect("batch index");
+                black_box(n)
+            })
+        });
+    });
 }
 
 fn bench_search_and_keyset(c: &mut Criterion) {

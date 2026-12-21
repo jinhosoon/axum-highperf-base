@@ -1,4 +1,5 @@
-use rust_api::{create_router, run_healthcheck, telemetry, AppConfig, ItemRepo};
+use rust_api::{run_healthcheck, serve_unified, telemetry, AppConfig, ItemRepo};
+use tokio::net::TcpListener;
 
 #[tokio::main]
 async fn main() {
@@ -12,24 +13,39 @@ async fn main() {
     // ── 로깅 초기화 ──
     telemetry::init_tracing();
 
-    // ── 의존성 주입 (Outbound Adapter → Inbound HTTP Router) ──
+    // ── 의존성 주입 (Outbound SearchEngine → Unified HTTP + optional gRPC Server) ──
     let repository = ItemRepo::from_config(&config)
         .await
         .expect("Failed to initialize item repository");
     tracing::info!(
         backend = repository.backend_name(),
+        max_items = config.max_in_memory_items,
+        grpc_port = ?config.grpc_port,
+        initial_corpus = ?config.initial_corpus_jsonl,
         "Storage adapter initialized"
     );
-    let app = create_router(repository, &config);
 
-    // ── 서버 시작 & Graceful Shutdown ──
-    let listener = tokio::net::TcpListener::bind(config.bind_addr())
+    let http_listener = TcpListener::bind(config.bind_addr())
         .await
-        .expect("Failed to bind TCP listener");
-    tracing::info!("🚀 Server listening on {}", listener.local_addr().unwrap());
+        .expect("Failed to bind HTTP TCP listener");
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(telemetry::shutdown_signal())
-        .await
-        .expect("Server exited with error");
+    let grpc_listener = match config.grpc_socket_addr() {
+        Some(Ok(addr)) => Some(
+            TcpListener::bind(addr)
+                .await
+                .expect("Failed to bind gRPC TCP listener"),
+        ),
+        Some(Err(err)) => panic!("Invalid GRPC_HOST:GRPC_PORT socket address: {err}"),
+        None => None,
+    };
+
+    serve_unified(
+        http_listener,
+        grpc_listener,
+        repository,
+        &config,
+        telemetry::shutdown_signal(),
+    )
+    .await
+    .expect("Unified server exited with error");
 }
