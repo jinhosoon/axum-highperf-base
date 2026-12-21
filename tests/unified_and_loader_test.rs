@@ -359,3 +359,251 @@ async fn unified_server_shares_single_load_tracker_across_rest_and_grpc() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn warmup_write_gate_rejects_only_writes_and_keeps_reads_and_health_open() {
+    let repo = ItemRepo::in_memory();
+    // Seed 1 paper before entering warm-up mode so reads can verify it
+    let seeded = repo
+        .create(rust_api::domain::model::CreateItem {
+            title: REAL_ARXIV_PAPERS[0].0.to_string(),
+            content: REAL_ARXIV_PAPERS[0].1.to_string(),
+        })
+        .await
+        .unwrap();
+    repo.set_ready(false);
+
+    let cfg = AppConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        grpc_host: "127.0.0.1".to_string(),
+        grpc_port: None,
+        grpc_max_connections: 32,
+        grpc_max_concurrent_streams: 16,
+        initial_corpus_jsonl: None,
+        allowed_origins: vec![],
+        api_key: Some(Arc::from("gate-secret")),
+        allow_unauthenticated_writes: false,
+        max_concurrency: 64,
+        max_in_memory_items: 100,
+        request_timeout_secs: 5,
+    };
+    let app = create_router(repo.clone(), &cfg, cfg.write_policy());
+
+    // 1. Unauthenticated write still fails 401 before warm-up gate
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/items")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"title": "t", "content": "c"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Authenticated REST writes return 503 + Retry-After: 5
+    for (method, uri, body) in [
+        (
+            "POST",
+            "/api/items".to_string(),
+            Body::from(json!({"title": "t", "content": "c"}).to_string()),
+        ),
+        (
+            "PUT",
+            format!("/api/items/{}", seeded.id),
+            Body::from(json!({"title": "new"}).to_string()),
+        ),
+        ("DELETE", format!("/api/items/{}", seeded.id), Body::empty()),
+    ] {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(&uri)
+            .header("x-api-key", "gate-secret");
+        if method != "DELETE" {
+            req = req.header("content-type", "application/json");
+        }
+        let res = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE, "{method}");
+        assert_eq!(
+            res.headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()),
+            Some("5"),
+            "missing Retry-After on {method}"
+        );
+    }
+
+    // 3. REST reads & /health remain 200 OK
+    for uri in ["/health", "/api/items", "/api/items/search?q=diphoton"] {
+        let res = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "uri={uri}");
+    }
+
+    // 4. gRPC writes return Unavailable while reads remain open
+    let (grpc_addr, grpc_handle) = rust_api::grpc_service::spawn_grpc_server(
+        repo.as_search_engine().clone(),
+        WritePolicy::AllowAll,
+    )
+    .await
+    .unwrap();
+    let mut grpc_client = ItemServiceClient::connect(format!("http://{grpc_addr}"))
+        .await
+        .unwrap();
+
+    let create_err = grpc_client
+        .create_item(GrpcRequest::new(CreateItemRequest {
+            title: "blocked".to_string(),
+            content: "warming up".to_string(),
+        }))
+        .await
+        .expect_err("gRPC CreateItem blocked during warm-up");
+    assert_eq!(create_err.code(), tonic::Code::Unavailable);
+
+    let del_err = grpc_client
+        .delete_item(GrpcRequest::new(
+            rust_api::grpc_service::pb::DeleteItemRequest {
+                id: seeded.id.to_string(),
+            },
+        ))
+        .await
+        .expect_err("gRPC DeleteItem blocked during warm-up");
+    assert_eq!(del_err.code(), tonic::Code::Unavailable);
+
+    let fetched = grpc_client
+        .get_item(GrpcRequest::new(GetItemRequest {
+            id: seeded.id.to_string(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(fetched.id, seeded.id.to_string());
+
+    let mut stream = grpc_client
+        .search_items_stream(GrpcRequest::new(SearchItemsRequest {
+            query: "diphoton".to_string(),
+            limit: 5,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(stream.message().await.unwrap().is_some());
+
+    grpc_handle.abort();
+}
+
+#[tokio::test]
+async fn serve_unified_returns_err_and_closes_both_listeners_on_loader_failure() {
+    let bad_corpus = temp_jsonl_path("bad_failfast");
+    std::fs::write(&bad_corpus, "{invalid json line}\n").unwrap();
+
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let grpc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let grpc_addr = grpc_listener.local_addr().unwrap();
+
+    let cfg = AppConfig {
+        host: "127.0.0.1".to_string(),
+        port: http_addr.port(),
+        grpc_host: "127.0.0.1".to_string(),
+        grpc_port: Some(grpc_addr.port()),
+        grpc_max_connections: 32,
+        grpc_max_concurrent_streams: 16,
+        initial_corpus_jsonl: Some(bad_corpus.clone()),
+        allowed_origins: vec![],
+        api_key: None,
+        allow_unauthenticated_writes: false,
+        max_concurrency: 64,
+        max_in_memory_items: 100,
+        request_timeout_secs: 5,
+    };
+
+    let repo = ItemRepo::in_memory();
+    let res = tokio::time::timeout(
+        Duration::from_secs(5),
+        serve_unified(
+            http_listener,
+            Some(grpc_listener),
+            repo,
+            &cfg,
+            std::future::pending(),
+        ),
+    )
+    .await
+    .expect("serve_unified must terminate quickly on corpus failure");
+    let _ = std::fs::remove_file(&bad_corpus);
+
+    assert!(res.is_err(), "loader failure must return Err from serve_unified");
+    assert!(
+        tokio::net::TcpStream::connect(http_addr).await.is_err(),
+        "HTTP listener must be closed after fail-fast shutdown"
+    );
+    assert!(
+        tokio::net::TcpStream::connect(grpc_addr).await.is_err(),
+        "gRPC listener must be closed after fail-fast shutdown"
+    );
+}
+
+#[tokio::test]
+async fn serve_unified_aborts_in_progress_loader_and_returns_ok_on_shutdown() {
+    // Use real arXiv papers repeated in a local temp file so loader stays active long enough
+    // for the shutdown signal to cancel it mid-flight (no synthetic text invented).
+    let corpus_path = temp_jsonl_path("abort_on_shutdown");
+    let mut chunk = String::new();
+    for (idx, (title, content)) in REAL_ARXIV_PAPERS.iter().enumerate() {
+        let line = json!({
+            "arxiv_id": format!("0704.000{}", idx + 1),
+            "title": title,
+            "content": content,
+        });
+        chunk.push_str(&line.to_string());
+        chunk.push('\n');
+    }
+    let repeated = chunk.repeat(400); // 2,000 real records
+    std::fs::write(&corpus_path, repeated).unwrap();
+
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".to_string(),
+        port: http_listener.local_addr().unwrap().port(),
+        grpc_host: "127.0.0.1".to_string(),
+        grpc_port: None,
+        grpc_max_connections: 32,
+        grpc_max_concurrent_streams: 16,
+        initial_corpus_jsonl: Some(corpus_path.clone()),
+        allowed_origins: vec![],
+        api_key: None,
+        allow_unauthenticated_writes: false,
+        max_concurrency: 64,
+        max_in_memory_items: 5_000,
+        request_timeout_secs: 5,
+    };
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let repo = ItemRepo::in_memory_with_max_items(cfg.max_in_memory_items);
+    let _ = shutdown_tx.send(());
+
+    let res = tokio::time::timeout(
+        Duration::from_secs(5),
+        serve_unified(http_listener, None, repo, &cfg, async move {
+            let _ = shutdown_rx.await;
+        }),
+    )
+    .await
+    .expect("serve_unified exits cleanly on shutdown signal");
+    let _ = std::fs::remove_file(&corpus_path);
+
+    assert!(
+        res.is_ok(),
+        "external shutdown during warm-up must return Ok(()), got: {res:?}"
+    );
+}

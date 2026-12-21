@@ -1,14 +1,17 @@
 use axum::{
     extract::{Request, State},
-    http::{header, HeaderValue, Method},
+    http::{header, HeaderValue, Method, StatusCode},
     middleware::Next,
-    response::Response,
+    response::{IntoResponse, Response},
+    Json,
 };
+use serde_json::json;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::config::AppConfig;
 use crate::domain::{error::AppError, WritePolicy};
 use crate::http::error::HttpError;
+use crate::store::ItemRepo;
 
 /// ALLOWED_ORIGINS 설정을 기반으로 최소 권한 CORS 레이어 생성
 pub fn build_cors_layer(config: &AppConfig) -> CorsLayer {
@@ -62,4 +65,29 @@ pub async fn api_key_auth(
         }
     }
     Ok(next.run(req).await)
+}
+
+/// 초기 코퍼스 워밍업 중(`INITIAL_CORPUS_JSONL` 적재 중) 쓰기 작업만 `503 + Retry-After: 5`로 거부
+///
+/// - 읽기와 `/health`·`/ready`·`/internal/probe`는 차단하지 않습니다.
+/// - `INITIAL_CORPUS_JSONL` 미설정 시 `is_ready()`가 기본 `true`이므로 동작 변화가 없습니다.
+pub async fn warmup_write_gate(
+    State(repo): State<ItemRepo>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if matches!(*req.method(), Method::POST | Method::PUT | Method::DELETE) && !repo.is_ready() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "5")],
+            Json(json!({
+                "error": {
+                    "code": 503,
+                    "message": "Search engine corpus warm-up in progress"
+                }
+            })),
+        )
+            .into_response();
+    }
+    next.run(req).await
 }

@@ -22,7 +22,7 @@ use handler::{
     create_item, delete_item, get_item, health_check, list_items, readiness_check, search_items,
     update_item,
 };
-use middleware::{api_key_auth, build_cors_layer};
+use middleware::{api_key_auth, build_cors_layer, warmup_write_gate};
 use probe::{probe_handler, rif_load_shedding, LoadTracker};
 
 /// 최대 요청 본문 크기 (64 KiB)
@@ -52,6 +52,7 @@ pub fn create_router_with_tracker(
         .max_concurrency
         .min(tokio::sync::Semaphore::MAX_PERMITS);
 
+    let repo = repo.into();
     let api_routes = Router::new()
         .route("/api/items", get(list_items).post(create_item))
         .route("/api/items/search", get(search_items))
@@ -59,6 +60,9 @@ pub fn create_router_with_tracker(
             "/api/items/{id}",
             get(get_item).put(update_item).delete(delete_item),
         )
+        // Axum route_layer runs outer-to-inner in reverse registration order:
+        // rif_load_shedding -> ConcurrencyLimit -> api_key_auth -> warmup_write_gate
+        .route_layer(from_fn_with_state(repo.clone(), warmup_write_gate))
         .route_layer(from_fn_with_state(write_policy, api_key_auth))
         .route_layer(ConcurrencyLimitLayer::new(max_rif.max(1)))
         .route_layer(from_fn_with_state(load_tracker.clone(), rif_load_shedding));
@@ -71,7 +75,7 @@ pub fn create_router_with_tracker(
         .route("/health", get(health_check))
         .route("/ready", get(readiness_check))
         .merge(api_routes)
-        .with_state(repo.into())
+        .with_state(repo)
         .merge(probe_route)
         .layer(DefaultBodyLimit::max(MAX_BODY_SIZE))
         .layer(

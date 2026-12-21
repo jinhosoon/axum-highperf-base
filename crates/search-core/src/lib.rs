@@ -343,7 +343,7 @@ impl SearchEngine {
     ///
     /// - 락 획득 전에 도메인 검증(`Item::try_new`)을 마쳐 락 보유 시간을 최소화합니다.
     /// - 하나의 `index` 쓰기 락 안에서 최대 `inputs.len()`건을 일괄 반영하여 건별 락 획득 오버헤드를 줄입니다.
-    /// - 남은 용량(`max_items`)만큼만 원자적으로 예약하며, 상한 초과 시 `AppError::TooManyRequests`를 반환합니다.
+    /// - 배치 전체 건수(`inputs.len()`)를 원자적으로 예약하며, 남은 용량이 부족하면 부분 삽입 없이 전체 배치를 `AppError::TooManyRequests`로 거부합니다.
     pub async fn index_batch(&self, inputs: Vec<CreateItem>) -> Result<usize, AppError> {
         if inputs.is_empty() {
             return Ok(0);

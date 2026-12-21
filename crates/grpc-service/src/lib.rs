@@ -280,6 +280,15 @@ impl GrpcItemService {
         Ok(())
     }
 
+    fn ensure_ready_for_write(&self) -> Result<(), Status> {
+        if !self.engine.is_ready() {
+            return Err(Status::unavailable(
+                "Search engine corpus warm-up in progress",
+            ));
+        }
+        Ok(())
+    }
+
     fn effective_deadline(&self, started_at: Instant, metadata: &MetadataMap) -> Instant {
         let budget = match parse_grpc_timeout(metadata) {
             Some(client_timeout) => client_timeout.min(self.request_timeout),
@@ -299,6 +308,7 @@ impl ItemService for GrpcItemService {
     ) -> Result<Response<pb::ItemReply>, Status> {
         let _guard = self.acquire_admission()?;
         self.authorize_write(request.metadata())?;
+        self.ensure_ready_for_write()?;
         let req = request.into_inner();
         let item = self
             .engine
@@ -334,6 +344,7 @@ impl ItemService for GrpcItemService {
     ) -> Result<Response<pb::DeleteItemReply>, Status> {
         let _guard = self.acquire_admission()?;
         self.authorize_write(request.metadata())?;
+        self.ensure_ready_for_write()?;
         let id = parse_uuid(&request.into_inner().id)?;
         self.engine.delete(id).await.map_err(app_error_to_status)?;
         Ok(Response::new(pb::DeleteItemReply { deleted: true }))
@@ -402,56 +413,85 @@ impl AsyncWrite for PermittedTcpStream {
 /// `accept()` 전에 전역 연결 수 `Semaphore` 퍼밋을 먼저 획득해 CPU 스핀 없이 상한을 강제합니다.
 /// 상한 도달 시 초과 연결은 커널 `listen` backlog에서 대기하며, 연결 종료 시 `Drop`으로 퍼밋이 자동 반납됩니다.
 /// `serve_with_incoming*`는 `Server::tcp_nodelay`를 무시하므로 수락 소켓에 `TCP_NODELAY`를 직접 설정합니다.
+/// 스트림 드롭 시 백그라운드 `accept` 태스크를 즉시 `abort()`하여 `TcpListener` 소켓을 동기적으로 닫습니다.
+pub struct BoundedNodelayIncoming {
+    rx: tokio_stream::wrappers::ReceiverStream<io::Result<PermittedTcpStream>>,
+    accept_abort: AbortHandle,
+}
+
+impl Stream for BoundedNodelayIncoming {
+    type Item = io::Result<PermittedTcpStream>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.rx).poll_next(cx)
+    }
+}
+
+impl Drop for BoundedNodelayIncoming {
+    fn drop(&mut self) {
+        self.accept_abort.abort();
+    }
+}
+
 pub fn bounded_nodelay_incoming(
     listener: TcpListener,
     max_connections: usize,
-) -> impl Stream<Item = io::Result<PermittedTcpStream>> {
+) -> BoundedNodelayIncoming {
+    bounded_nodelay_incoming_with_handle(listener, max_connections).0
+}
+
+fn bounded_nodelay_incoming_with_handle(
+    listener: TcpListener,
+    max_connections: usize,
+) -> (BoundedNodelayIncoming, JoinHandle<()>) {
     let semaphore = Arc::new(Semaphore::new(max_connections.max(1)));
-    async_stream_unfold(listener, semaphore)
-}
-
-struct BoundedIncomingState {
-    listener: TcpListener,
-    semaphore: Arc<Semaphore>,
-}
-
-fn async_stream_unfold(
-    listener: TcpListener,
-    semaphore: Arc<Semaphore>,
-) -> impl Stream<Item = io::Result<PermittedTcpStream>> {
-    tokio_stream::wrappers::ReceiverStream::new({
-        let (tx, rx) = tokio::sync::mpsc::channel(1);
-        let state = BoundedIncomingState {
-            listener,
-            semaphore,
-        };
-        tokio::spawn(async move {
-            loop {
-                // `tx.reserve()` waits until Hyper polls the previous accepted stream,
-                // avoiding unbounded queued sockets when shutting down or stalled.
-                let Ok(slot) = tx.reserve().await else {
-                    break;
-                };
-                let Ok(permit) = Arc::clone(&state.semaphore).acquire_owned().await else {
-                    break;
-                };
-                match state.listener.accept().await {
-                    Ok((stream, _addr)) => {
-                        let _ = stream.set_nodelay(true);
-                        slot.send(Ok(PermittedTcpStream {
-                            inner: stream,
-                            _permit: permit,
-                        }));
-                    }
-                    Err(err) => {
-                        drop(permit);
-                        slot.send(Err(err));
-                    }
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let task = tokio::spawn(async move {
+        loop {
+            let slot = tokio::select! {
+                biased;
+                _ = tx.closed() => break,
+                res = tx.reserve() => match res {
+                    Ok(slot) => slot,
+                    Err(_) => break,
+                }
+            };
+            let permit = tokio::select! {
+                biased;
+                _ = tx.closed() => break,
+                res = Arc::clone(&semaphore).acquire_owned() => match res {
+                    Ok(permit) => permit,
+                    Err(_) => break,
+                }
+            };
+            let accepted = tokio::select! {
+                biased;
+                _ = tx.closed() => break,
+                res = listener.accept() => res,
+            };
+            match accepted {
+                Ok((stream, _addr)) => {
+                    let _ = stream.set_nodelay(true);
+                    slot.send(Ok(PermittedTcpStream {
+                        inner: stream,
+                        _permit: permit,
+                    }));
+                }
+                Err(err) => {
+                    drop(permit);
+                    slot.send(Err(err));
                 }
             }
-        });
-        rx
-    })
+        }
+    });
+    let abort_handle = task.abort_handle();
+    (
+        BoundedNodelayIncoming {
+            rx: tokio_stream::wrappers::ReceiverStream::new(rx),
+            accept_abort: abort_handle,
+        },
+        task,
+    )
 }
 
 /// Runs the gRPC server on an already-bound `listener` with explicit `WritePolicy`,
@@ -466,7 +506,8 @@ where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     let local_addr = listener.local_addr()?;
-    let incoming = bounded_nodelay_incoming(listener, config.max_connections);
+    let (incoming, accept_task) =
+        bounded_nodelay_incoming_with_handle(listener, config.max_connections);
     tracing::info!(
         addr = %local_addr,
         max_connections = config.max_connections,
@@ -475,7 +516,11 @@ where
         timeout_ms = config.request_timeout.as_millis() as u64,
         "🚀 gRPC server listening"
     );
-    serve_grpc_with_incoming(incoming, engine, config, shutdown).await
+    let result = serve_grpc_with_incoming(incoming, engine, config, shutdown).await;
+    // `incoming` is dropped inside `serve_grpc_with_incoming`, aborting the accept loop.
+    // Await its completion so the OS listening socket is guaranteed closed before returning.
+    let _ = accept_task.await;
+    result
 }
 
 /// Runs the gRPC server over a custom incoming stream (used by `serve_grpc_with_listener` and failure-propagation tests).
