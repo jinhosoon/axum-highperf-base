@@ -9,7 +9,10 @@ use jiff::Timestamp;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
-pub use analyzer::{is_english_stopword, normalize_scientific_stem, tokenize};
+pub use analyzer::{
+    is_english_stopword, normalize_scientific_stem, tokenize, ENGLISH_STOPWORDS,
+    ENGLISH_STOPWORD_COUNT, TECH_TOKENS,
+};
 
 use domain::{
     error::AppError,
