@@ -7,6 +7,18 @@ on:
       - "src/**"
       - "crates/**"
       - "tests/**"
+      - "benches/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "Dockerfile"
+      - ".github/workflows/ci-cd.yaml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "crates/**"
+      - "tests/**"
+      - "benches/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "Dockerfile"
@@ -31,6 +43,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Security audit (RustSec)
         uses: rustsec/audit-check@v2
@@ -50,14 +64,17 @@ jobs:
       - name: Install Protobuf compiler
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler
 
-      - name: Build & Test
+      - name: Lint, Build, Test & Compile Benchmarks
         run: |
+          cargo clippy --workspace --all-targets -- -D warnings
           cargo build --workspace --release
           cargo test --workspace --release
+          cargo bench --workspace --no-run
 
   # ── Docker 이미지 빌드 & Push ──
   docker-push:
     needs: build-and-test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write

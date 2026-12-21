@@ -15,8 +15,11 @@ use domain::{
     port::ItemRepository,
 };
 
-/// 인메모리 저장소 기본 최대 저장 항목 수 (`MAX_IN_MEMORY_ITEMS` 미설정 시)
-pub const DEFAULT_MAX_IN_MEMORY_ITEMS: usize = 50_000;
+/// 검색 엔진 기본 최대 저장 항목 수 (`MAX_IN_MEMORY_ITEMS` 미설정 시)
+pub const DEFAULT_MAX_ITEMS: usize = 50_000;
+
+/// 호환성 별칭 (`DEFAULT_MAX_ITEMS`)
+pub const DEFAULT_MAX_IN_MEMORY_ITEMS: usize = DEFAULT_MAX_ITEMS;
 
 /// 동시성 락 경합 완화를 위한 샤드 개수 (2의 거듭제곱)
 pub const NUM_SHARDS: usize = 64;
@@ -282,24 +285,27 @@ fn shard_index(id: Uuid) -> usize {
 
 type ShardMap = RwLock<HashMap<Uuid, Arc<Item>>>;
 
-/// Outbound Adapter: 64-Shard `RwLock` + 인메모리 역색인(BM25) 기반 고동시성 저장소
+/// 순수 Rust 64-Shard `RwLock` + 인메모리 역색인(Okapi BM25 Top-K) 검색 엔진 코어
 #[derive(Debug, Clone)]
-pub struct InMemoryItemRepository {
+pub struct SearchEngine {
     shards: Arc<[ShardMap; NUM_SHARDS]>,
     index: Arc<RwLock<InvertedIndex>>,
     count: Arc<AtomicUsize>,
     max_items: usize,
 }
 
-impl Default for InMemoryItemRepository {
+/// 기존 호출자 호환을 위한 타입 별칭
+pub type InMemoryItemRepository = SearchEngine;
+
+impl Default for SearchEngine {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl InMemoryItemRepository {
+impl SearchEngine {
     pub fn new() -> Self {
-        Self::with_max_items(DEFAULT_MAX_IN_MEMORY_ITEMS)
+        Self::with_max_items(DEFAULT_MAX_ITEMS)
     }
 
     pub fn with_max_items(max_items: usize) -> Self {
@@ -356,7 +362,7 @@ impl InMemoryItemRepository {
     }
 }
 
-impl ItemRepository for InMemoryItemRepository {
+impl ItemRepository for SearchEngine {
     async fn find_page(&self, query: PageQuery) -> Result<ItemPage, AppError> {
         let idx = self.index.read().await;
         let candidate_ids = idx.page_ids(query.cursor(), query.limit() + 1);
@@ -456,5 +462,5 @@ impl ItemRepository for InMemoryItemRepository {
 }
 
 #[cfg(test)]
-#[path = "../../tests/internal/memory_cancel_safety.rs"]
+#[path = "../tests/internal/cancel_safety.rs"]
 mod tests;

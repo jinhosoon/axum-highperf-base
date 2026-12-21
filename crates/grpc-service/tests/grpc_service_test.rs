@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
+use domain::error::AppError;
 use grpc_service::{
     app_error_to_status, pb, pb::item_service_client::ItemServiceClient,
     serve_grpc_with_listener, spawn_grpc_server, spawn_grpc_server_with_api_key,
 };
-use rust_api::{domain::error::AppError, ItemRepo};
+use search_core::SearchEngine;
 use test_support::fixtures::REAL_ARXIV_PAPERS;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -20,7 +21,7 @@ impl Drop for AbortOnDrop {
 }
 
 async fn connect_test_client() -> (ItemServiceClient<tonic::transport::Channel>, AbortOnDrop) {
-    let (addr, handle) = spawn_grpc_server(ItemRepo::in_memory())
+    let (addr, handle) = spawn_grpc_server(SearchEngine::new())
         .await
         .expect("gRPC server binds");
     let client = ItemServiceClient::connect(format!("http://{addr}"))
@@ -189,7 +190,7 @@ async fn serve_grpc_handles_requests_and_graceful_shutdown() {
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let server_handle = tokio::spawn(async move {
-        serve_grpc_with_listener(listener, ItemRepo::in_memory(), None, async move {
+        serve_grpc_with_listener(listener, SearchEngine::new(), None, async move {
             let _ = shutdown_rx.await;
         })
         .await
@@ -222,7 +223,7 @@ async fn serve_grpc_handles_requests_and_graceful_shutdown() {
 #[tokio::test]
 async fn grpc_write_rpcs_enforce_api_key_authentication() {
     let (addr, handle) = spawn_grpc_server_with_api_key(
-        ItemRepo::in_memory(),
+        SearchEngine::new(),
         Some(Arc::from("grpc-secret-key")),
     )
     .await

@@ -2,6 +2,7 @@ use jiff::Timestamp;
 use uuid::Uuid;
 
 use domain::{
+    constant_time_eq,
     error::AppError,
     model::{
         CreateItem, Item, ItemContent, ItemTitle, PageCursor, PageQuery, SearchQuery, UpdateItem,
@@ -141,4 +142,12 @@ fn domain_newtypes_validation_display_and_apply_update_work() {
     .unwrap();
     assert_eq!(item.title, "Updated");
     assert_eq!(item.content, "Updated body");
+}
+
+#[test]
+fn constant_time_eq_compares_bytes_accurately() {
+    assert!(constant_time_eq(b"", b""));
+    assert!(constant_time_eq(b"secret-key", b"secret-key"));
+    assert!(!constant_time_eq(b"secret-key", b"secret-kez"));
+    assert!(!constant_time_eq(b"short", b"longer-key"));
 }

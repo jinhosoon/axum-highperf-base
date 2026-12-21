@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/domain", "crates/grpc-service", "crates/test-support"]
+members = [".", "crates/domain", "crates/search-core", "crates/grpc-service", "crates/test-support"]
 resolver = "2"
 
 [workspace.dependencies]
@@ -18,6 +18,7 @@ edition = "2021"
 
 [dependencies]
 domain = { path = "crates/domain" }
+search-core = { path = "crates/search-core" }
 axum = "0.8"
 tokio = { workspace = true }
 serde = { workspace = true }

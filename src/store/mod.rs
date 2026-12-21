@@ -1,5 +1,3 @@
-pub mod memory;
-
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -11,7 +9,9 @@ use domain::{
 
 use crate::config::AppConfig;
 
-pub use memory::{InMemoryItemRepository, DEFAULT_MAX_IN_MEMORY_ITEMS};
+pub use search_core::{
+    InMemoryItemRepository, SearchEngine, DEFAULT_MAX_IN_MEMORY_ITEMS, DEFAULT_MAX_ITEMS,
+};
 
 /// 닫힌 다형성(Closed Polymorphism) 기반 저장소 열거형
 ///
@@ -19,16 +19,16 @@ pub use memory::{InMemoryItemRepository, DEFAULT_MAX_IN_MEMORY_ITEMS};
 /// `Box<dyn Future>` 동적 할당 없이 컴파일 타임 정적 디스패치를 유지합니다.
 #[derive(Debug, Clone)]
 pub enum ItemRepo {
-    Memory(InMemoryItemRepository),
+    Memory(SearchEngine),
 }
 
 impl ItemRepo {
     pub fn in_memory() -> Self {
-        Self::Memory(InMemoryItemRepository::new())
+        Self::Memory(SearchEngine::new())
     }
 
     pub fn in_memory_with_max_items(max_items: usize) -> Self {
-        Self::Memory(InMemoryItemRepository::with_max_items(max_items))
+        Self::Memory(SearchEngine::with_max_items(max_items))
     }
 
     /// 런타임 설정에 따라 검색 엔진 저장소 어댑터를 초기화
@@ -90,8 +90,8 @@ impl ItemRepo {
     }
 }
 
-impl From<InMemoryItemRepository> for ItemRepo {
-    fn from(repo: InMemoryItemRepository) -> Self {
+impl From<SearchEngine> for ItemRepo {
+    fn from(repo: SearchEngine) -> Self {
         Self::Memory(repo)
     }
 }
