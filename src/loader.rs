@@ -4,7 +4,7 @@ use std::time::Instant;
 use domain::{error::AppError, model::CreateItem};
 use serde::Deserialize;
 use tokio::fs::File;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 use crate::store::ItemRepo;
 
@@ -58,13 +58,18 @@ pub async fn load_corpus_jsonl(
 
     loop {
         line_buf.clear();
-        let bytes_read = reader.read_until(b'\n', &mut line_buf).await.map_err(|err| {
-            AppError::Internal(format!(
-                "Failed reading corpus JSONL '{}' at line {}: {err}",
-                path_ref.display(),
-                line_no + 1
-            ))
-        })?;
+        // `take(MAX + 1)`로 읽기 상한을 먼저 걸어 개행 없는 초대형 라인의 선점 메모리 버퍼링(OOM)을 차단
+        let bytes_read = (&mut reader)
+            .take((MAX_JSONL_LINE_BYTES as u64) + 1)
+            .read_until(b'\n', &mut line_buf)
+            .await
+            .map_err(|err| {
+                AppError::Internal(format!(
+                    "Failed reading corpus JSONL '{}' at line {}: {err}",
+                    path_ref.display(),
+                    line_no + 1
+                ))
+            })?;
         if bytes_read == 0 {
             break;
         }

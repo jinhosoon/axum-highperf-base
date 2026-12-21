@@ -142,6 +142,18 @@ async fn load_corpus_jsonl_keeps_ready_false_on_missing_malformed_or_oversized_i
     let _ = std::fs::remove_file(&huge_path);
     assert!(matches!(huge_err, AppError::BadRequest(_)));
     assert!(!repo_huge.is_ready());
+
+    // 4. 개행('\n')이 없는 512 KiB 파일 -> take(MAX+1)로 읽기 도중 즉시 BadRequest 반환
+    let no_nl_path = temp_jsonl_path("oversized_no_newline");
+    let no_nl_payload = "x".repeat(512 * 1024);
+    std::fs::write(&no_nl_path, no_nl_payload).unwrap();
+    let repo_no_nl = ItemRepo::in_memory();
+    let no_nl_err = load_corpus_jsonl(&repo_no_nl, &no_nl_path, 10)
+        .await
+        .unwrap_err();
+    let _ = std::fs::remove_file(&no_nl_path);
+    assert!(matches!(no_nl_err, AppError::BadRequest(_)));
+    assert!(!repo_no_nl.is_ready());
 }
 
 #[tokio::test]
