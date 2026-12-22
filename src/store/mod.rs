@@ -89,8 +89,9 @@ impl ItemRepo {
     }
 
     pub fn readiness(&self) -> ReadinessStatus {
+        let ready = self.is_ready();
         let indexed_items = self.len();
-        if self.is_ready() {
+        if ready {
             ReadinessStatus::Ready { indexed_items }
         } else {
             ReadinessStatus::WarmingUp { indexed_items }

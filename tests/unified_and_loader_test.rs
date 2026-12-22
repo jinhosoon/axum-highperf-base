@@ -1007,3 +1007,79 @@ async fn serve_unified_exits_immediately_without_waiting_for_drain_timeout_when_
         "idle server must not wait for 10s drain timeout, elapsed={elapsed:?}"
     );
 }
+
+#[tokio::test]
+async fn serve_unified_from_config_binds_localhost_hostname() {
+    let http_probe = TcpListener::bind("localhost:0").await.unwrap();
+    let http_port = http_probe.local_addr().unwrap().port();
+    drop(http_probe);
+
+    let grpc_probe = TcpListener::bind("localhost:0").await.unwrap();
+    let grpc_port = grpc_probe.local_addr().unwrap().port();
+    drop(grpc_probe);
+
+    let cfg = AppConfig {
+        host: "localhost".to_string(),
+        port: http_port,
+        grpc_host: "localhost".to_string(),
+        grpc_port: Some(grpc_port),
+        grpc_max_connections: 32,
+        grpc_max_concurrent_streams: 16,
+        initial_corpus_jsonl: None,
+        allowed_origins: vec![],
+        api_key: None,
+        allow_unauthenticated_writes: true,
+        max_concurrency: 16,
+        max_in_memory_items: 100,
+        request_timeout_secs: 5,
+        shutdown_drain_timeout: Duration::from_secs(5),
+    };
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_cfg = cfg.clone();
+    let server_handle = tokio::spawn(async move {
+        rust_api::serve_unified_from_config(ItemRepo::in_memory(), &server_cfg, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    let mut grpc_client = None;
+    for _ in 0..50 {
+        if let Ok(c) = ItemServiceClient::connect(format!("http://localhost:{grpc_port}")).await {
+            grpc_client = Some(c);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut grpc_client = grpc_client.expect("gRPC client connects to localhost");
+    let grpc_err = grpc_client
+        .get_item(GrpcRequest::new(GetItemRequest {
+            id: "00000000-0000-0000-0000-000000000000".to_string(),
+        }))
+        .await
+        .expect_err("NotFound expected");
+    assert_eq!(grpc_err.code(), tonic::Code::NotFound);
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut http_stream = tokio::net::TcpStream::connect(("localhost", http_port))
+        .await
+        .unwrap();
+    http_stream
+        .write_all(
+            format!("GET /health HTTP/1.1\r\nHost: localhost:{http_port}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut raw = String::new();
+    http_stream.read_to_string(&mut raw).await.unwrap();
+    assert!(raw.starts_with("HTTP/1.1 200 OK"));
+
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(3), server_handle)
+        .await
+        .expect("localhost unified server must shut down cleanly")
+        .unwrap()
+        .unwrap();
+}

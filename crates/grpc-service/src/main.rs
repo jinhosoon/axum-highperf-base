@@ -1,4 +1,3 @@
-use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -73,13 +72,7 @@ async fn main() -> ExitCode {
         .ok()
         .and_then(|p| p.parse().ok())
         .unwrap_or(50051);
-    let addr: SocketAddr = match format!("{host}:{port}").parse() {
-        Ok(addr) => addr,
-        Err(err) => {
-            tracing::error!(host = %host, port, error = %err, "Invalid GRPC_HOST:GRPC_PORT socket address");
-            return ExitCode::FAILURE;
-        }
-    };
+    let bind_addr = format!("{host}:{port}");
 
     let api_key: Option<Arc<str>> = std::env::var("API_KEY")
         .ok()
@@ -139,7 +132,9 @@ async fn main() -> ExitCode {
         "gRPC search engine initialized"
     );
 
-    if let Err(err) = grpc_service::serve_grpc(addr, engine, grpc_cfg, shutdown_signal()).await {
+    if let Err(err) =
+        grpc_service::serve_grpc(&bind_addr, engine, grpc_cfg, shutdown_signal()).await
+    {
         tracing::error!(error = %err, "gRPC server exited with error");
         return ExitCode::FAILURE;
     }

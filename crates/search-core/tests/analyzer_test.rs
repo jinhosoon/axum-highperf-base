@@ -99,6 +99,10 @@ fn normalize_scientific_stem_matches_tokenizer_and_stopwords_invariants_hold() {
     assert_eq!(tokenize("C++가 C#한"), vec!["c", "가", "c", "한"]);
     assert_eq!(tokenize("C++ 가 C# 한"), vec!["c++", "가", "c#", "한"]);
 
+    // Non-ASCII uppercase (U+212A Kelvin sign) whose lowercase is ASCII routes through push_ascii_word
+    assert_eq!(tokenize("\u{212A}ernels"), tokenize("kernels"));
+    assert_eq!(tokenize("\u{212A}ernels"), vec!["kernel"]);
+
     // Long ASCII token (> 64 bytes) exercises push_ascii_word heap fallback path
     let long_token = "a".repeat(70);
     assert_eq!(tokenize(&long_token), vec![long_token]);

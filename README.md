@@ -64,7 +64,7 @@ Arch Linux 환경에서 `release` 프로파일(`opt-level = 3`, `lto = true`, `c
 
 ### 200,000건 실제 arXiv 논문(`arxiv-200k.jsonl`, 186 MB) 단일 프로세스 실측 (Step 1-B, R5 분석기 반영 후 재측정)
 
-> **측정 환경 & 한계 선제 명시**: `6-core / 15.5 GiB` 단일 호스트 Co-located (`fortio 1.77` `-c 16 -qps 0 -t 10s` 3회 중앙값 + `grpc-load-driver` + 통합 `rust-api` REST `:18082` & gRPC `:50052` 동시 리스닝). `InvertedIndex`는 단일 `RwLock` 구조이므로 읽기 위주 워크로드에서는 빠르지만, 20만 건 규모에서 고빈도 동시 쓰기(Write)가 섞이면 쓰기 락 경합이 발생합니다. **또한 `arxiv-200k.jsonl`은 기본 `k8s/deployment.yaml` 메모리 제한(`128Mi`) 및 기본 `MAX_IN_MEMORY_ITEMS=50000`에 들어가지 않습니다**(`~387–396 MB` RSS, `MAX_IN_MEMORY_ITEMS >= 200000` 필요).
+> **측정 환경 & 한계 선제 명시**: `6-core / 15.5 GiB` 단일 호스트 Co-located (`fortio 1.77` `-c 16 -qps 0 -t 10s` 3회 중앙값 + `grpc-load-driver` + 통합 `rust-api` REST `:18082` & gRPC `:50052` 동시 리스닝). `InvertedIndex`는 단일 `RwLock` 구조이므로 읽기 위주 워크로드에서는 빠르지만, 20만 건 규모에서 고빈도 동시 쓰기(Write)가 섞이면 쓰기 락 경합이 발생합니다. **저장소가 Pod별 인메모리이므로 `replicas >= 2`이면 쓰기가 한 Pod에만 반영되고 Pod 교체 시 사라집니다.** 또한 `arxiv-200k.jsonl`은 기본 `k8s/deployment.yaml` 메모리 제한(`128Mi`) 및 기본 `MAX_IN_MEMORY_ITEMS=50000`에 들어가지 않으므로 20만 건 단일 Pod 예제는 [deploy/arxiv-200k/deployment.yaml](deploy/arxiv-200k/deployment.yaml)로 분리했습니다 (`docker run --read-only --memory=768m --cpus=2`에서 `/ready 200` (`5,795 ms`), 프로세스 `VmHWM 396,312 kB` (`387.02 MiB`), cgroup `memory.peak 569.66 MiB` (`383.4 MiB / 768 MiB`) 확인, **실제 Kubernetes 클러스터에서는 미검증**).
 
 - **스트리밍 기동 적재 (`INITIAL_CORPUS_JSONL`)**: `/health` **`15.17 ms`** 즉시 기동 (`/ready` `503 warming_up` 확인) → **200,000건 적재 완료 `5.742 s` (`34,831.07 docs/sec`)** → `/ready` `200 ready` 자동 개방
 - **프로세스 메모리 (`VmRSS` / `VmHWM`)**: 20만 건 색인 직후 **`387.16 MB`**, 370만+ REST/gRPC 요청 부하 직후 **`396.06 MB`** (`AsyncReadExt::take(128 KiB + 1)`로 개행 없는 초대형 라인도 버퍼링 전 차단)
@@ -171,12 +171,12 @@ docker run -e API_KEY=<YOUR_SECRET> -p 8080:8080 rust-api
 - `CreateItem (CreateItemRequest) returns (ItemReply)` *(쓰기 RPC — `WritePolicy` 적용: 기본 `DenyAll`, `API_KEY` 설정 시 `x-api-key` 또는 `authorization: Bearer <token>` 필수, 워밍업 중 `Code::Unavailable`)*
 - `GetItem (GetItemRequest) returns (ItemReply)`
 - `DeleteItem (DeleteItemRequest) returns (DeleteItemReply)` *(쓰기 RPC — 동일 `WritePolicy` 및 워밍업 게이트 적용)*
-- `SearchItemsStream (SearchItemsRequest) returns (stream ScoredItemReply)` *(공유 `LoadTracker` RIF → `Code::ResourceExhausted`, `64 KiB` 디코드 상한 → `Code::OutOfRange`, 스트림 본문 데드라인 `min(grpc-timeout, request_timeout)` 초과 절단 시 `Code::DeadlineExceeded`)*
+- `SearchItemsStream (SearchItemsRequest) returns (stream ScoredItemReply)` *(공유 `LoadTracker` RIF → `Code::ResourceExhausted`, `64 KiB` 디코드 상한 → `Code::OutOfRange`, 스트림 본문 데드라인 `min(grpc-timeout, request_timeout)`은 **핸들러 실행 시작 시점 기준**으로 계산되며 초과 절단 시 `Code::DeadlineExceeded`)*
 
-> **스트림 정체 메모리 상한 & 미해결 한계 (정직한 선제 공개)**: 느리거나 읽기를 멈춘 HTTP/2 클라이언트는 연결이 끊길 때까지 `hyper`/`h2` 송신 버퍼를 점유할 수 있습니다(HTTP/2 PING은 flow control 영향을 받지 않아 keepalive만으로 정리 불가). 본 서버는 데드라인 도달 시 `RifGuard`를 즉시 해제하고 전역 TCP 연결 수 `C`(`GRPC_MAX_CONNECTIONS`, 기본 `32`)와 연결당 동시 스트림 수 `M`(`GRPC_MAX_CONCURRENT_STREAMS`, 기본 `16`)을 제한하여 최악 정체 메모리를 **`C × M × (스트림당 약 150 KiB)`**(기본값 `32 × 16 × 150 KiB ≈ 75 MiB`, **`소스 기반 계산, 실측 아님`**)로 유한화합니다.
-> - 산정 근거: (a) `h2-0.4.21`의 `max_send_buffer_size` `400 KiB`는 연결당이 아니라 **스트림당** 상한이며(`server.rs:980`), (b) 아이템 길이 제한이 문자 수 기준이라 UTF-8 최대 약 `40 KB`, (c) `tonic` `EncodeBody`가 `32 KiB` yield threshold까지 메시지를 묶어 미전송 청크가 최대 약 `72 KiB`이고 `hyper` `buffered_data`와 `h2` 큐를 합치면 스트림당 약 `150 KiB`입니다.
+> **스트림 정체 메모리 상한 & 연결 강제 회수 한계 (정직한 선제 공개)**: 느리거나 읽기를 멈춘 HTTP/2 클라이언트는 연결이 끊길 때까지 `hyper`/`h2` 송신 버퍼를 점유할 수 있습니다(HTTP/2 PING은 flow control 영향을 받지 않아 keepalive만으로 정리 불가). 본 서버는 (1) 데드라인 도달 시 `RifGuard`를 즉시 해제하고, (2) 전역 TCP 연결 수 `C`(`GRPC_MAX_CONNECTIONS`, 기본 `32`)와 연결당 동시 스트림 수 `M`(`GRPC_MAX_CONCURRENT_STREAMS`, 기본 `16`)을 제한해 정체 메모리의 보수적 상한을 **`C × M × (스트림당 약 150 KiB)`**(기본값 `32 × 16 × 150 KiB ≈ 75 MiB`, **`소스 기반 계산, 실측 아님`**)로 유한화하며, (3) `Server::builder()`에 `.max_connection_age(300초)` 및 `.max_connection_age_grace(30초)`를 적용해 멈춘 연결을 강제 회수합니다.
+> - 산정 근거: (a) `h2-0.4.21`의 `max_send_buffer_size` `400 KiB`는 연결당이 아니라 **스트림당** 상한이며(`server.rs:980`), (b) 아이템 길이 제한이 문자 수 기준이라 UTF-8 최대 약 `40 KB`, (c) `GuardedSearchStream`이 아이템마다 yield하므로 `tonic` `EncodeBody`의 미전송 청크는 32 KiB 묶음이 아니라 **아이템 1건(최대 약 `40 KB` + 프레이밍)**이며, `hyper` `buffered_data`와 `h2` 큐 여유분까지 감안해 스트림당 `150 KiB`를 보수적 상한으로 둡니다.
 > - 연결 상한 `C`에 도달하면 초과 연결은 OS `listen` backlog에서 대기합니다.
-> - **연결 강제 종료를 통한 완전 회수는 예정 작업**입니다.
+> - **`tonic 0.14.9` 연결 회수 한계**: `max_connection_age`(300s)와 `max_connection_age_grace`(30s)를 함께 설정하면 `tonic` 0.14.9는 `age` 시점에 `GOAWAY`를 먼저 보내지 않고 `age + grace`(`330초`)에 연결을 즉시 끊습니다(`ForcefulShutdown`). 따라서 정상 클라이언트도 약 330초마다 재연결하며, 그 순간 진행 중이던 RPC가 실패하거나 `CreateItem`의 성공 여부를 호출자가 알 수 없게 될 수 있습니다.
 
 ### 환경변수 설정
 
@@ -192,6 +192,7 @@ docker run -e API_KEY=<YOUR_SECRET> -p 8080:8080 rust-api
 | `rust-api` | `GRPC_HOST` / `GRPC_PORT` | `HOST` / *(미설정 시 비활성화)* | `GRPC_PORT`(예: `50051`) 설정 시 단일 프로세스 안에서 동일 인덱스·`LoadTracker`를 공유하는 gRPC 리스너 동시 기동 |
 | `rust-api` / `grpc-service` | `GRPC_MAX_CONNECTIONS` | `32` | gRPC 전역 최대 동시 TCP 연결 수 `C` (초과 시 OS `listen` backlog 대기) |
 | `rust-api` / `grpc-service` | `GRPC_MAX_CONCURRENT_STREAMS` | `16` | gRPC 연결당 최대 동시 HTTP/2 스트림 수 `M` |
+| `rust-api` / `grpc-service` | `SHUTDOWN_DRAIN_TIMEOUT_SECS` | `15` | Graceful shutdown 시 HTTP+gRPC 합산 drain 대기 상한(범위 `1~300`초; Kubernetes에서는 `terminationGracePeriodSeconds`, 현재 `30`초보다 짧아야 함) |
 | `grpc-service` (단독 바이너리) | `GRPC_HOST` / `GRPC_PORT` | `0.0.0.0` / `50051` | 단독 gRPC 서버 실행 시 바인딩 호스트 및 포트 |
 
 > **참고**: 외부 RDB 어댑터 분리 이후 `DATABASE_URL`이 설정되어 있으면 무시되며, 기동 시 인메모리 휘발 저장임을 알리는 `WARN` 로그가 출력됩니다. `SIGTERM`/`SIGINT` 수신 시 진행 중인 코퍼스 적재 태스크를 `abort`하고 정상 종료 코드 `0`을 반환합니다.
@@ -267,7 +268,8 @@ curl http://localhost:8080/internal/probe
 │   └── unified_and_loader_test.rs      # 워밍업 게이트, take 라인 캡, 조기 종료/시그널 전파, 공유 RIF
 ├── flake.nix                           # Nix Flakes 재현 가능 개발/빌드 환경 (`flake.lock` 포함)
 ├── Dockerfile                          # 멀티 스테이지 빌드 (보안 강화 + 자체 헬스체크)
-├── k8s/                                # Deployment (RollingUpdate), Service, HPA (2~10 Pods)
+├── k8s/                                # 기본 소규모 Deployment (RollingUpdate), Service, HPA (2~10 Pods)
+├── deploy/arxiv-200k/                  # 20만 건 PVC 마운트 단일 Pod 독립 Deployment 예제 (Argo CD k8s/ 분리)
 ├── docs/images/                        # 벤치마크, Argo CD GitOps, HPA 오토스케일링 실측 캡처
 └── .github/workflows/
     └── ci-cd.yaml                      # CI/CD 파이프라인 (PR: RustSec + Clippy + Test + Bench no-run / main: GHCR)

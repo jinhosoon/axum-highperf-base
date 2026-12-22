@@ -258,6 +258,10 @@ fn push_unicode_word(out: &mut Vec<String>, raw: &str) {
         return;
     }
     let lower = raw.to_lowercase();
+    if lower.is_ascii() {
+        push_ascii_word(out, lower.as_bytes());
+        return;
+    }
     if !lower.is_empty() {
         out.push(lower);
     }

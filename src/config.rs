@@ -1,4 +1,3 @@
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -160,8 +159,8 @@ impl AppConfig {
         format!("{}:{}", self.host, self.port)
     }
 
-    pub fn grpc_socket_addr(&self) -> Option<Result<SocketAddr, std::net::AddrParseError>> {
+    pub fn grpc_bind_addr(&self) -> Option<String> {
         self.grpc_port
-            .map(|port| format!("{}:{port}", self.grpc_host).parse())
+            .map(|port| format!("{}:{port}", self.grpc_host))
     }
 }
