@@ -1144,6 +1144,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "domain",
+ "grpc-service",
  "http-body-util",
  "jiff",
  "search-core",
@@ -1152,6 +1153,7 @@ dependencies = [
  "test-support",
  "thiserror",
  "tokio",
+ "tonic",
  "tower",
  "tower-http",
  "tracing",

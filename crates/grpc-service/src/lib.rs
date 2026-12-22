@@ -1,27 +1,87 @@
 use std::error::Error;
+use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
 
 use domain::{
-    constant_time_eq,
     error::AppError,
     model::{CreateItem, Item, ScoredItem, SearchQuery},
     port::ItemRepository,
+    LoadTracker, RifGuard, WritePolicy,
 };
 use search_core::SearchEngine;
-use tokio::net::TcpListener;
-use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
-use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
-use tokio_stream::StreamExt;
-use tonic::{transport::Server, Request, Response, Status};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::{AbortHandle, JoinHandle};
+use tokio::time::Instant;
+use tokio_stream::Stream;
+use tonic::{
+    metadata::MetadataMap,
+    transport::{server::Connected, server::TcpConnectInfo, Server},
+    Request, Response, Status,
+};
 use uuid::Uuid;
+
+pub use tokio_stream;
+pub use tonic;
 
 pub mod pb {
     tonic::include_proto!("items.v1");
 }
 
 use pb::item_service_server::{ItemService, ItemServiceServer};
+
+/// gRPC 요청 디코딩 메시지 최대 크기 (REST `MAX_BODY_SIZE = 64 KiB`와 일치)
+pub const MAX_GRPC_MESSAGE_BYTES: usize = 64 * 1024;
+
+/// gRPC 기본 요청/스트림 본문 데드라인 (REST `request_timeout_secs = 10s`와 일치)
+pub const DEFAULT_GRPC_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// gRPC 기본 전역 최대 동시 TCP 연결 수 (`C = 32`, 초과 연결은 OS `listen` backlog 대기)
+pub const DEFAULT_GRPC_MAX_CONNECTIONS: usize = 32;
+
+/// gRPC 기본 연결당 최대 동시 HTTP/2 스트림 수 (`M = 16`, Hyper 기본 `200`에서 축소)
+pub const DEFAULT_GRPC_MAX_CONCURRENT_STREAMS: u32 = 16;
+
+/// gRPC 기본 전역 RIF 상한 (단독 실행 시 기본값; 통합 모드에서는 REST와 단일 `LoadTracker` 공유)
+pub const DEFAULT_GRPC_MAX_CONCURRENCY: usize = 1024;
+
+/// gRPC Graceful shutdown drain 기본 시간 상한 (요청 타임아웃 10s 초과, K8s `terminationGracePeriodSeconds: 30` 미만)
+pub const DEFAULT_GRPC_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+
+const SECONDS_IN_HOUR: u64 = 60 * 60;
+const SECONDS_IN_MINUTE: u64 = 60;
+const MAX_GRPC_TIMEOUT_VALUE_DIGITS: usize = 8;
+
+/// gRPC 서버 통합 보안·리소스 제한 설정
+#[derive(Debug, Clone)]
+pub struct GrpcServerConfig {
+    pub write_policy: WritePolicy,
+    pub load_tracker: LoadTracker,
+    pub request_timeout: Duration,
+    pub shutdown_drain_timeout: Duration,
+    pub max_decoding_message_size: usize,
+    pub max_connections: usize,
+    pub max_concurrent_streams: u32,
+}
+
+impl GrpcServerConfig {
+    pub fn new(write_policy: WritePolicy, load_tracker: LoadTracker) -> Self {
+        Self {
+            write_policy,
+            load_tracker,
+            request_timeout: DEFAULT_GRPC_TIMEOUT,
+            shutdown_drain_timeout: DEFAULT_GRPC_SHUTDOWN_DRAIN_TIMEOUT,
+            max_decoding_message_size: MAX_GRPC_MESSAGE_BYTES,
+            max_connections: DEFAULT_GRPC_MAX_CONNECTIONS,
+            max_concurrent_streams: DEFAULT_GRPC_MAX_CONCURRENT_STREAMS,
+        }
+    }
+}
 
 /// Maps domain `AppError` variants onto semantic gRPC `tonic::Status` codes.
 pub fn app_error_to_status(err: AppError) -> Status {
@@ -59,58 +119,204 @@ fn parse_uuid(raw: &str) -> Result<Uuid, Status> {
     Uuid::parse_str(raw.trim()).map_err(|_| Status::invalid_argument("Invalid item UUID format"))
 }
 
+/// Parses gRPC wire `grpc-timeout` metadata header (`<= 8` ASCII digits + `H|M|S|m|u|n`).
+fn parse_grpc_timeout(metadata: &MetadataMap) -> Option<Duration> {
+    let raw = metadata.get("grpc-timeout")?.to_str().ok()?.trim();
+    if raw.len() < 2 {
+        return None;
+    }
+    let (digits, unit) = raw.split_at(raw.len() - 1);
+    if digits.is_empty()
+        || digits.len() > MAX_GRPC_TIMEOUT_VALUE_DIGITS
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let value: u64 = digits.parse().ok()?;
+    match unit {
+        "H" => Some(Duration::from_secs(value.saturating_mul(SECONDS_IN_HOUR))),
+        "M" => Some(Duration::from_secs(value.saturating_mul(SECONDS_IN_MINUTE))),
+        "S" => Some(Duration::from_secs(value)),
+        "m" => Some(Duration::from_millis(value)),
+        "u" => Some(Duration::from_micros(value)),
+        "n" => Some(Duration::from_nanos(value)),
+        _ => None,
+    }
+}
+
+/// 무채널(producer 태스크 없는) `SearchItemsStream` 응답 래퍼.
+///
+/// - `RifGuard`와 데드라인 감시 타이머를 함께 보유합니다.
+/// - Hyper `PipeToSendStream`이 HTTP/2 송신 윈도우 고갈로 `poll_next` 호출을 멈추더라도
+///   감시 타이머가 데드라인 도래 시 즉시 `guard_slot.take()`를 수행해 공유 RIF 슬롯을 회수합니다.
+/// - 미전송 데이터가 남아 있는 상태에서만 `Status::deadline_exceeded`를 1회 반환해
+///   정상 완료 직후의 오탐(`2-d`)을 방지합니다.
+pub struct GuardedSearchStream {
+    items: std::vec::IntoIter<ScoredItem>,
+    deadline: Instant,
+    guard_slot: Arc<Mutex<Option<RifGuard>>>,
+    watcher_abort: AbortHandle,
+    needs_yield: bool,
+    finished: bool,
+}
+
+impl GuardedSearchStream {
+    fn new(results: Vec<ScoredItem>, guard: RifGuard, deadline: Instant) -> Self {
+        let guard_slot = Arc::new(Mutex::new(Some(guard)));
+        let watcher_slot = Arc::clone(&guard_slot);
+        let watcher = tokio::spawn(async move {
+            tokio::time::sleep_until(deadline).await;
+            if let Ok(mut slot) = watcher_slot.lock() {
+                slot.take();
+            }
+        });
+        Self {
+            items: results.into_iter(),
+            deadline,
+            guard_slot,
+            watcher_abort: watcher.abort_handle(),
+            needs_yield: false,
+            finished: false,
+        }
+    }
+
+    fn release_guard(&mut self) {
+        self.watcher_abort.abort();
+        if let Ok(mut slot) = self.guard_slot.lock() {
+            slot.take();
+        }
+    }
+}
+
+impl Stream for GuardedSearchStream {
+    type Item = Result<pb::ScoredItemReply, Status>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if this.finished {
+            return Poll::Ready(None);
+        }
+
+        // 모든 데이터를 이미 반환한 뒤 데드라인이 지난 경우에는 정상 EOF 반환 (`2-d` 오탐 방지)
+        if this.items.as_slice().is_empty() {
+            this.finished = true;
+            this.release_guard();
+            return Poll::Ready(None);
+        }
+
+        // Tonic `EncodedBytes`가 32 KiB까지 전체 결과를 선점 버퍼링하지 않도록 아이템 1건마다 양보해
+        // 백프레셔/데드라인 검사가 실제 HTTP/2 송신 윈도우 정지에 반응하도록 보장
+        if this.needs_yield {
+            this.needs_yield = false;
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+
+        if Instant::now() >= this.deadline {
+            this.finished = true;
+            this.items = Vec::new().into_iter();
+            this.release_guard();
+            return Poll::Ready(Some(Err(Status::deadline_exceeded(
+                "Search stream deadline exceeded",
+            ))));
+        }
+
+        match this.items.next() {
+            Some(hit) => {
+                this.needs_yield = !this.items.as_slice().is_empty();
+                Poll::Ready(Some(Ok(scored_to_reply(hit))))
+            }
+            None => {
+                this.finished = true;
+                this.release_guard();
+                Poll::Ready(None)
+            }
+        }
+    }
+}
+
+impl Drop for GuardedSearchStream {
+    fn drop(&mut self) {
+        self.release_guard();
+    }
+}
+
 /// Tonic gRPC inbound adapter wrapping the standalone `search-core` `SearchEngine`.
 #[derive(Debug, Clone)]
 pub struct GrpcItemService {
     engine: SearchEngine,
-    api_key: Option<Arc<str>>,
+    write_policy: WritePolicy,
+    load_tracker: LoadTracker,
+    request_timeout: Duration,
 }
 
 impl GrpcItemService {
-    pub fn new(engine: SearchEngine) -> Self {
-        Self::with_api_key(engine, None)
-    }
-
-    pub fn with_api_key(engine: SearchEngine, api_key: Option<Arc<str>>) -> Self {
+    pub fn new(
+        engine: SearchEngine,
+        write_policy: WritePolicy,
+        load_tracker: LoadTracker,
+        request_timeout: Duration,
+    ) -> Self {
         Self {
             engine,
-            api_key: api_key.filter(|k| !k.is_empty()),
+            write_policy,
+            load_tracker,
+            request_timeout,
         }
     }
 
-    fn authorize_write(&self, metadata: &tonic::metadata::MetadataMap) -> Result<(), Status> {
-        if let Some(expected) = self.api_key.as_deref() {
-            let provided = metadata
-                .get("x-api-key")
-                .and_then(|v| v.to_str().ok())
-                .or_else(|| {
-                    metadata
-                        .get("authorization")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|v| v.strip_prefix("Bearer "))
-                });
+    fn acquire_admission(&self) -> Result<RifGuard, Status> {
+        self.load_tracker
+            .try_acquire()
+            .ok_or_else(|| Status::resource_exhausted("Service overloaded: max in-flight limit reached"))
+    }
 
-            let is_valid = provided
-                .map(|p| constant_time_eq(p.as_bytes(), expected.as_bytes()))
-                .unwrap_or(false);
+    fn authorize_write(&self, metadata: &MetadataMap) -> Result<(), Status> {
+        let provided = metadata
+            .get("x-api-key")
+            .and_then(|v| v.to_str().ok())
+            .or_else(|| {
+                metadata
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.strip_prefix("Bearer "))
+            });
 
-            if !is_valid {
-                return Err(Status::unauthenticated("Invalid or missing API key"));
-            }
+        if !self.write_policy.is_authorized(provided) {
+            return Err(Status::unauthenticated("Invalid or missing API key"));
         }
         Ok(())
+    }
+
+    fn ensure_ready_for_write(&self) -> Result<(), Status> {
+        if !self.engine.is_ready() {
+            return Err(Status::unavailable(
+                "Search engine corpus warm-up in progress",
+            ));
+        }
+        Ok(())
+    }
+
+    fn effective_deadline(&self, started_at: Instant, metadata: &MetadataMap) -> Instant {
+        let budget = match parse_grpc_timeout(metadata) {
+            Some(client_timeout) => client_timeout.min(self.request_timeout),
+            None => self.request_timeout,
+        };
+        started_at + budget
     }
 }
 
 #[tonic::async_trait]
 impl ItemService for GrpcItemService {
-    type SearchItemsStreamStream = ReceiverStream<Result<pb::ScoredItemReply, Status>>;
+    type SearchItemsStreamStream = GuardedSearchStream;
 
     async fn create_item(
         &self,
         request: Request<pb::CreateItemRequest>,
     ) -> Result<Response<pb::ItemReply>, Status> {
+        let _guard = self.acquire_admission()?;
         self.authorize_write(request.metadata())?;
+        self.ensure_ready_for_write()?;
         let req = request.into_inner();
         let item = self
             .engine
@@ -128,6 +334,7 @@ impl ItemService for GrpcItemService {
         &self,
         request: Request<pb::GetItemRequest>,
     ) -> Result<Response<pb::ItemReply>, Status> {
+        let _guard = self.acquire_admission()?;
         let id = parse_uuid(&request.into_inner().id)?;
         let item = self
             .engine
@@ -143,7 +350,9 @@ impl ItemService for GrpcItemService {
         &self,
         request: Request<pb::DeleteItemRequest>,
     ) -> Result<Response<pb::DeleteItemReply>, Status> {
+        let _guard = self.acquire_admission()?;
         self.authorize_write(request.metadata())?;
+        self.ensure_ready_for_write()?;
         let id = parse_uuid(&request.into_inner().id)?;
         self.engine.delete(id).await.map_err(app_error_to_status)?;
         Ok(Response::new(pb::DeleteItemReply { deleted: true }))
@@ -153,93 +362,284 @@ impl ItemService for GrpcItemService {
         &self,
         request: Request<pb::SearchItemsRequest>,
     ) -> Result<Response<Self::SearchItemsStreamStream>, Status> {
+        let started_at = Instant::now();
+        let guard = self.acquire_admission()?;
+        let deadline = self.effective_deadline(started_at, request.metadata());
         let req = request.into_inner();
         let limit = (req.limit > 0).then_some(req.limit as usize);
         let query = SearchQuery::try_new(&req.query, limit).map_err(app_error_to_status)?;
         let results = self.engine.search(query).await.map_err(app_error_to_status)?;
 
-        let (tx, rx) = mpsc::channel(32);
-        tokio::spawn(async move {
-            for hit in results {
-                if tx.send(Ok(scored_to_reply(hit))).await.is_err() {
-                    break;
-                }
-            }
-        });
-
-        Ok(Response::new(ReceiverStream::new(rx)))
+        Ok(Response::new(GuardedSearchStream::new(
+            results, guard, deadline,
+        )))
     }
 }
 
-fn nodelay_incoming(
-    listener: TcpListener,
-) -> impl tokio_stream::Stream<Item = std::io::Result<tokio::net::TcpStream>> {
-    // `serve_with_incoming*` ignores Server::tcp_nodelay, so set TCP_NODELAY explicitly
-    // on accepted sockets to avoid 40ms Linux Delayed ACK + Nagle stalls on HTTP/2 frames.
-    TcpListenerStream::new(listener).map(|res| {
-        res.inspect(|stream| {
-            let _ = stream.set_nodelay(true);
-        })
-    })
+/// 전역 연결 수 `Semaphore` 퍼밋을 소켓 수명과 함께 보유하는 `TcpStream` 래퍼
+pub struct PermittedTcpStream {
+    inner: TcpStream,
+    _permit: OwnedSemaphorePermit,
 }
 
-/// Runs the gRPC server on an already-bound `listener` with `TCP_NODELAY`,
-/// optional `API_KEY` write protection, and graceful shutdown.
+impl Connected for PermittedTcpStream {
+    type ConnectInfo = TcpConnectInfo;
+
+    fn connect_info(&self) -> Self::ConnectInfo {
+        self.inner.connect_info()
+    }
+}
+
+impl AsyncRead for PermittedTcpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for PermittedTcpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// `accept()` 전에 전역 연결 수 `Semaphore` 퍼밋을 먼저 획득해 CPU 스핀 없이 상한을 강제합니다.
+/// 상한 도달 시 초과 연결은 커널 `listen` backlog에서 대기하며, 연결 종료 시 `Drop`으로 퍼밋이 자동 반납됩니다.
+/// `serve_with_incoming*`는 `Server::tcp_nodelay`를 무시하므로 수락 소켓에 `TCP_NODELAY`를 직접 설정합니다.
+/// 스트림 드롭 시 백그라운드 `accept` 태스크를 즉시 `abort()`하여 `TcpListener` 소켓을 동기적으로 닫습니다.
+pub struct BoundedNodelayIncoming {
+    rx: tokio_stream::wrappers::ReceiverStream<io::Result<PermittedTcpStream>>,
+    accept_abort: AbortHandle,
+}
+
+impl Stream for BoundedNodelayIncoming {
+    type Item = io::Result<PermittedTcpStream>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.rx).poll_next(cx)
+    }
+}
+
+impl Drop for BoundedNodelayIncoming {
+    fn drop(&mut self) {
+        self.accept_abort.abort();
+    }
+}
+
+pub fn bounded_nodelay_incoming(
+    listener: TcpListener,
+    max_connections: usize,
+) -> BoundedNodelayIncoming {
+    bounded_nodelay_incoming_with_handle(listener, max_connections).0
+}
+
+pub fn bounded_nodelay_incoming_with_handle(
+    listener: TcpListener,
+    max_connections: usize,
+) -> (BoundedNodelayIncoming, JoinHandle<()>) {
+    let semaphore = Arc::new(Semaphore::new(max_connections.max(1)));
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let task = tokio::spawn(async move {
+        loop {
+            let slot = tokio::select! {
+                biased;
+                _ = tx.closed() => break,
+                res = tx.reserve() => match res {
+                    Ok(slot) => slot,
+                    Err(_) => break,
+                }
+            };
+            let permit = tokio::select! {
+                biased;
+                _ = tx.closed() => break,
+                res = Arc::clone(&semaphore).acquire_owned() => match res {
+                    Ok(permit) => permit,
+                    Err(_) => break,
+                }
+            };
+            let accepted = tokio::select! {
+                biased;
+                _ = tx.closed() => break,
+                res = listener.accept() => res,
+            };
+            match accepted {
+                Ok((stream, _addr)) => {
+                    let _ = stream.set_nodelay(true);
+                    slot.send(Ok(PermittedTcpStream {
+                        inner: stream,
+                        _permit: permit,
+                    }));
+                }
+                Err(err) => {
+                    drop(permit);
+                    slot.send(Err(err));
+                }
+            }
+        }
+    });
+    let abort_handle = task.abort_handle();
+    (
+        BoundedNodelayIncoming {
+            rx: tokio_stream::wrappers::ReceiverStream::new(rx),
+            accept_abort: abort_handle,
+        },
+        task,
+    )
+}
+
+/// Runs the gRPC server on an already-bound `listener` with explicit `WritePolicy`,
+/// shared `LoadTracker`, `64 KiB` decode cap, timeouts, global connection cap, and graceful shutdown.
 pub async fn serve_grpc_with_listener<F>(
     listener: TcpListener,
     engine: SearchEngine,
-    api_key: Option<Arc<str>>,
+    config: GrpcServerConfig,
     shutdown: F,
 ) -> Result<(), Box<dyn Error + Send + Sync>>
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     let local_addr = listener.local_addr()?;
-    let service = ItemServiceServer::new(GrpcItemService::with_api_key(engine, api_key));
-
-    tracing::info!("🚀 gRPC server listening on {local_addr}");
-    Server::builder()
-        .add_service(service)
-        .serve_with_incoming_shutdown(nodelay_incoming(listener), shutdown)
-        .await?;
-    Ok(())
+    let (incoming, accept_task) =
+        bounded_nodelay_incoming_with_handle(listener, config.max_connections);
+    tracing::info!(
+        addr = %local_addr,
+        max_connections = config.max_connections,
+        max_concurrent_streams = config.max_concurrent_streams,
+        max_decoding_bytes = config.max_decoding_message_size,
+        timeout_ms = config.request_timeout.as_millis() as u64,
+        "🚀 gRPC server listening"
+    );
+    let result = serve_grpc_with_incoming(incoming, engine, config, shutdown).await;
+    // `incoming` is dropped inside `serve_grpc_with_incoming`, aborting the accept loop.
+    // Await its completion so the OS listening socket is guaranteed closed before returning.
+    let _ = accept_task.await;
+    result
 }
 
-/// Runs the gRPC server on `bind_addr` with `TCP_NODELAY`, optional `API_KEY`
-/// write protection, and graceful shutdown.
+/// Runs the gRPC server over a custom incoming stream (used by `serve_grpc_with_listener` and failure-propagation tests).
+pub async fn serve_grpc_with_incoming<I, IO, IE, F>(
+    incoming: I,
+    engine: SearchEngine,
+    config: GrpcServerConfig,
+    shutdown: F,
+) -> Result<(), Box<dyn Error + Send + Sync>>
+where
+    I: Stream<Item = Result<IO, IE>>,
+    IO: AsyncRead + AsyncWrite + Connected + Unpin + Send + 'static,
+    IE: Into<Box<dyn Error + Send + Sync>>,
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let drain_timeout = config.shutdown_drain_timeout;
+    let max_streams = config.max_concurrent_streams.max(1);
+    let service = ItemServiceServer::new(GrpcItemService::new(
+        engine,
+        config.write_policy,
+        config.load_tracker,
+        config.request_timeout,
+    ))
+    .max_decoding_message_size(config.max_decoding_message_size);
+
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let server_fut = Server::builder()
+        .timeout(config.request_timeout)
+        .max_concurrent_streams(Some(max_streams))
+        .concurrency_limit_per_connection(max_streams as usize)
+        .add_service(service)
+        .serve_with_incoming_shutdown(incoming, async move {
+            if !*shutdown_rx.borrow() {
+                let _ = shutdown_rx.changed().await;
+            }
+        });
+    tokio::pin!(server_fut);
+    tokio::pin!(shutdown);
+
+    tokio::select! {
+        res = &mut server_fut => {
+            res?;
+            return Ok(());
+        }
+        _ = &mut shutdown => {
+            let _ = shutdown_tx.send(true);
+        }
+    }
+
+    match tokio::time::timeout(drain_timeout, &mut server_fut).await {
+        Ok(res) => {
+            res?;
+            Ok(())
+        }
+        Err(_) => {
+            tracing::warn!(
+                drain_timeout_ms = drain_timeout.as_millis() as u64,
+                "gRPC graceful shutdown drain timed out; aborting remaining server future"
+            );
+            // `server_fut`가 드롭되면서 accept 루프는 정리되지만, tonic 내부에서 별도로 spawn된
+            // 개별 연결 태스크는 abort/drop으로 즉시 죽지 않으며 `main` 반환 시 런타임과 함께 정리됩니다.
+            Ok(())
+        }
+    }
+}
+
+/// Runs the gRPC server on `bind_addr` with explicit `GrpcServerConfig` and graceful shutdown.
 pub async fn serve_grpc<F>(
     bind_addr: SocketAddr,
     engine: SearchEngine,
-    api_key: Option<Arc<str>>,
+    config: GrpcServerConfig,
     shutdown: F,
 ) -> Result<(), Box<dyn Error + Send + Sync>>
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     let listener = TcpListener::bind(bind_addr).await?;
-    serve_grpc_with_listener(listener, engine, api_key, shutdown).await
+    serve_grpc_with_listener(listener, engine, config, shutdown).await
 }
 
-/// Spawns a live gRPC server on an ephemeral loopback port (`127.0.0.1:0`) with `TCP_NODELAY`.
+/// Spawns a live gRPC server on `127.0.0.1:0` with explicit `WritePolicy` and default limits.
 pub async fn spawn_grpc_server(
     engine: SearchEngine,
+    write_policy: WritePolicy,
 ) -> Result<(SocketAddr, JoinHandle<()>), Box<dyn Error + Send + Sync>> {
-    spawn_grpc_server_with_api_key(engine, None).await
+    let config = GrpcServerConfig::new(write_policy, LoadTracker::new(DEFAULT_GRPC_MAX_CONCURRENCY));
+    spawn_grpc_server_with_config(engine, config).await
 }
 
-/// Spawns a live gRPC server on an ephemeral loopback port (`127.0.0.1:0`) with `TCP_NODELAY`
-/// and optional `API_KEY` write protection.
-pub async fn spawn_grpc_server_with_api_key(
+/// Spawns a live gRPC server on `127.0.0.1:0` with explicit `GrpcServerConfig`.
+pub async fn spawn_grpc_server_with_config(
     engine: SearchEngine,
-    api_key: Option<Arc<str>>,
+    config: GrpcServerConfig,
 ) -> Result<(SocketAddr, JoinHandle<()>), Box<dyn Error + Send + Sync>> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
-    let service = ItemServiceServer::new(GrpcItemService::with_api_key(engine, api_key));
-    let incoming = nodelay_incoming(listener);
+    let incoming = bounded_nodelay_incoming(listener, config.max_connections);
+    let max_streams = config.max_concurrent_streams.max(1);
+    let service = ItemServiceServer::new(GrpcItemService::new(
+        engine,
+        config.write_policy,
+        config.load_tracker,
+        config.request_timeout,
+    ))
+    .max_decoding_message_size(config.max_decoding_message_size);
 
     let handle = tokio::spawn(async move {
         let _ = Server::builder()
+            .timeout(config.request_timeout)
+            .max_concurrent_streams(Some(max_streams))
+            .concurrency_limit_per_connection(max_streams as usize)
             .add_service(service)
             .serve_with_incoming(incoming)
             .await;

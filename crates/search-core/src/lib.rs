@@ -1,11 +1,18 @@
+pub mod analyzer;
+
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::ops::Bound;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use jiff::Timestamp;
 use tokio::sync::RwLock;
 use uuid::Uuid;
+
+pub use analyzer::{
+    is_english_stopword, normalize_scientific_stem, tokenize, ENGLISH_STOPWORDS,
+    ENGLISH_STOPWORD_COUNT, TECH_TOKENS,
+};
 
 use domain::{
     error::AppError,
@@ -264,14 +271,6 @@ impl InvertedIndex {
     }
 }
 
-/// 한·영 유니코드 알파벳/숫자 기반 토크나이저 (소문자 정규화 + 구두점 분리)
-pub fn tokenize(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_alphanumeric())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_lowercase())
-        .collect()
-}
-
 #[inline]
 fn shard_index(id: Uuid) -> usize {
     let bytes = id.as_bytes();
@@ -284,6 +283,7 @@ fn shard_index(id: Uuid) -> usize {
 }
 
 type ShardMap = RwLock<HashMap<Uuid, Arc<Item>>>;
+type ShardWriteGuard<'a> = tokio::sync::RwLockWriteGuard<'a, HashMap<Uuid, Arc<Item>>>;
 
 /// 순수 Rust 64-Shard `RwLock` + 인메모리 역색인(Okapi BM25 Top-K) 검색 엔진 코어
 #[derive(Debug, Clone)]
@@ -291,6 +291,7 @@ pub struct SearchEngine {
     shards: Arc<[ShardMap; NUM_SHARDS]>,
     index: Arc<RwLock<InvertedIndex>>,
     count: Arc<AtomicUsize>,
+    ready: Arc<AtomicBool>,
     max_items: usize,
 }
 
@@ -314,6 +315,7 @@ impl SearchEngine {
             shards: Arc::new(shards),
             index: Arc::new(RwLock::new(InvertedIndex::default())),
             count: Arc::new(AtomicUsize::new(0)),
+            ready: Arc::new(AtomicBool::new(true)),
             max_items: max_items.max(1),
         }
     }
@@ -324,6 +326,64 @@ impl SearchEngine {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    pub fn max_items(&self) -> usize {
+        self.max_items
+    }
+
+    /// 엔진 준비 상태 조회 (`INITIAL_CORPUS_JSONL` 스트리밍 적재 중에는 `false`, 완료 후 `true`)
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    /// 기동 워밍업 게이트 상태 설정 (`/ready` 프로브 제어)
+    pub fn set_ready(&self, ready: bool) {
+        self.ready.store(ready, Ordering::Release);
+    }
+
+    /// 대량 코퍼스 스트리밍 적재용 배치 색인 (`index → shards[0..64]` 고정 순서 준수 및 취소 안전성 보장)
+    ///
+    /// - 락 획득 전에 도메인 검증(`Item::try_new`)을 마쳐 락 보유 시간을 최소화합니다.
+    /// - 하나의 `index` 쓰기 락 안에서 최대 `inputs.len()`건을 일괄 반영하여 건별 락 획득 오버헤드를 줄입니다.
+    /// - 배치 전체 건수(`inputs.len()`)를 원자적으로 예약하며, 남은 용량이 부족하면 부분 삽입 없이 전체 배치를 `AppError::TooManyRequests`로 거부합니다.
+    pub async fn index_batch(&self, inputs: Vec<CreateItem>) -> Result<usize, AppError> {
+        if inputs.is_empty() {
+            return Ok(0);
+        }
+
+        let mut validated = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            validated.push(Arc::new(Item::try_new(input)?));
+        }
+
+        let mut idx = self.index.write().await;
+        // 고정 락 계층(`index` → 오름차순 `shard_idx`)으로 필요한 샤드만 중복 없이 획득
+        let mut by_shard: [Vec<Arc<Item>>; NUM_SHARDS] = std::array::from_fn(|_| Vec::new());
+        for item in validated {
+            by_shard[shard_index(item.id)].push(item);
+        }
+
+        let mut shard_guards: Vec<(usize, ShardWriteGuard<'_>)> = Vec::new();
+        for (s_idx, bucket) in by_shard.iter().enumerate() {
+            if !bucket.is_empty() {
+                let guard = self.shards[s_idx].write().await;
+                shard_guards.push((s_idx, guard));
+            }
+        }
+
+        // 모든 `.await`가 끝난 뒤 용량을 원자적으로 예약하고 삽입·역색인을 커밋 (Future 취소 시 누수 0)
+        let batch_len = by_shard.iter().map(Vec::len).sum::<usize>();
+        self.try_reserve_many(batch_len)?;
+
+        for (s_idx, mut guard) in shard_guards {
+            for item in &by_shard[s_idx] {
+                guard.insert(item.id, Arc::clone(item));
+                idx.index_item(item);
+            }
+        }
+
+        Ok(batch_len)
     }
 
     /// 일관된 전역 락 획득 순서(`index` → `shard`)로 데드락을 방지하고,
@@ -342,16 +402,20 @@ impl SearchEngine {
 
     /// Lock-free CAS로 최대 저장 용량(`self.max_items`)을 원자적으로 검증·예약
     fn try_reserve_capacity(&self) -> Result<(), AppError> {
+        self.try_reserve_many(1)
+    }
+
+    fn try_reserve_many(&self, n: usize) -> Result<(), AppError> {
         let mut current = self.count.load(Ordering::Acquire);
         loop {
-            if current >= self.max_items {
+            if current.saturating_add(n) > self.max_items {
                 return Err(AppError::TooManyRequests(
                     "Maximum storage capacity reached".to_string(),
                 ));
             }
             match self.count.compare_exchange_weak(
                 current,
-                current + 1,
+                current + n,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {

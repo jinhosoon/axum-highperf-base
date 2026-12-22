@@ -8,7 +8,7 @@ use http_body_util::BodyExt;
 use rust_api::{
     domain::error::AppError,
     http::error::HttpError,
-    run_healthcheck, AppConfig, LoadTracker,
+    run_healthcheck, AppConfig, LoadTracker, WritePolicy,
 };
 
 #[test]
@@ -36,6 +36,83 @@ fn parse_max_in_memory_items_handles_bounds() {
         AppConfig::parse_max_in_memory_items(Some("150000")),
         150_000
     );
+}
+
+#[test]
+fn parse_optional_port_and_path_handle_empty_zero_and_valid_inputs() {
+    assert_eq!(AppConfig::parse_optional_port(None), None);
+    assert_eq!(AppConfig::parse_optional_port(Some("")), None);
+    assert_eq!(AppConfig::parse_optional_port(Some("   ")), None);
+    assert_eq!(AppConfig::parse_optional_port(Some("0")), None);
+    assert_eq!(AppConfig::parse_optional_port(Some("invalid")), None);
+    assert_eq!(AppConfig::parse_optional_port(Some(" 50051 ")), Some(50051));
+
+    assert_eq!(AppConfig::parse_optional_path(None), None);
+    assert_eq!(AppConfig::parse_optional_path(Some("  ")), None);
+    assert_eq!(
+        AppConfig::parse_optional_path(Some(" local-labs/datasets/arxiv-200k.jsonl "))
+            .unwrap()
+            .to_str(),
+        Some("local-labs/datasets/arxiv-200k.jsonl")
+    );
+
+    let mut cfg = AppConfig::from_env();
+    cfg.grpc_host = "127.0.0.1".to_string();
+    cfg.grpc_port = Some(50051);
+    assert_eq!(
+        cfg.grpc_socket_addr().unwrap().unwrap().to_string(),
+        "127.0.0.1:50051"
+    );
+    cfg.grpc_port = None;
+    assert!(cfg.grpc_socket_addr().is_none());
+}
+
+#[test]
+fn parse_bool_flag_and_grpc_limits_enforce_fail_closed_defaults() {
+    assert!(!AppConfig::parse_bool_flag(None));
+    assert!(!AppConfig::parse_bool_flag(Some("")));
+    assert!(!AppConfig::parse_bool_flag(Some("0")));
+    assert!(!AppConfig::parse_bool_flag(Some("false")));
+    assert!(AppConfig::parse_bool_flag(Some("1")));
+    assert!(AppConfig::parse_bool_flag(Some(" TRUE ")));
+
+    assert_eq!(AppConfig::parse_grpc_max_connections(None), 32);
+    assert_eq!(AppConfig::parse_grpc_max_connections(Some("0")), 32);
+    assert_eq!(
+        AppConfig::parse_shutdown_drain_timeout(None),
+        Duration::from_secs(15)
+    );
+    assert_eq!(
+        AppConfig::parse_shutdown_drain_timeout(Some("0")),
+        Duration::from_secs(15)
+    );
+    assert_eq!(
+        AppConfig::parse_shutdown_drain_timeout(Some("500")),
+        Duration::from_secs(15)
+    );
+    assert_eq!(
+        AppConfig::parse_shutdown_drain_timeout(Some("20")),
+        Duration::from_secs(20)
+    );
+    assert_eq!(AppConfig::parse_grpc_max_connections(Some("99999")), 32);
+    assert_eq!(AppConfig::parse_grpc_max_connections(Some("64")), 64);
+
+    assert_eq!(AppConfig::parse_grpc_max_concurrent_streams(None), 16);
+    assert_eq!(AppConfig::parse_grpc_max_concurrent_streams(Some("0")), 16);
+    assert_eq!(
+        AppConfig::parse_grpc_max_concurrent_streams(Some("99999")),
+        16
+    );
+    assert_eq!(AppConfig::parse_grpc_max_concurrent_streams(Some("8")), 8);
+
+    let mut cfg = AppConfig::from_env();
+    cfg.api_key = None;
+    cfg.allow_unauthenticated_writes = false;
+    assert_eq!(cfg.write_policy(), WritePolicy::DenyAll);
+    cfg.allow_unauthenticated_writes = true;
+    assert_eq!(cfg.write_policy(), WritePolicy::AllowAll);
+    cfg.api_key = Some("secret".into());
+    assert_eq!(cfg.write_policy(), WritePolicy::RequireKey("secret".into()));
 }
 
 #[test]

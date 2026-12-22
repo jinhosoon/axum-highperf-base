@@ -13,6 +13,13 @@ pub use search_core::{
     InMemoryItemRepository, SearchEngine, DEFAULT_MAX_IN_MEMORY_ITEMS, DEFAULT_MAX_ITEMS,
 };
 
+/// 준비 상태(Readiness) 열거형 (기존 `AppError::TooManyRequests` 오용 제거)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadinessStatus {
+    Ready { indexed_items: usize },
+    WarmingUp { indexed_items: usize },
+}
+
 /// 닫힌 다형성(Closed Polymorphism) 기반 저장소 열거형
 ///
 /// 제네릭(`<R: ItemRepository>`)과 터보피쉬(`::<R>`) 전염을 제거하면서도
@@ -47,9 +54,46 @@ impl ItemRepo {
         }
     }
 
-    pub async fn health_check(&self) -> Result<(), AppError> {
+    pub fn as_search_engine(&self) -> &SearchEngine {
         match self {
-            Self::Memory(_) => Ok(()),
+            Self::Memory(engine) => engine,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Memory(engine) => engine.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn is_ready(&self) -> bool {
+        match self {
+            Self::Memory(engine) => engine.is_ready(),
+        }
+    }
+
+    pub fn set_ready(&self, ready: bool) {
+        match self {
+            Self::Memory(engine) => engine.set_ready(ready),
+        }
+    }
+
+    pub async fn index_batch(&self, inputs: Vec<CreateItem>) -> Result<usize, AppError> {
+        match self {
+            Self::Memory(engine) => engine.index_batch(inputs).await,
+        }
+    }
+
+    pub fn readiness(&self) -> ReadinessStatus {
+        let indexed_items = self.len();
+        if self.is_ready() {
+            ReadinessStatus::Ready { indexed_items }
+        } else {
+            ReadinessStatus::WarmingUp { indexed_items }
         }
     }
 

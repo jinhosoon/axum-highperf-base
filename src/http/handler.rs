@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::domain::model::{CreateItem, Item, ItemPage, PageQuery, ScoredItem, SearchQuery, UpdateItem};
 use crate::http::error::HttpError;
-use crate::store::ItemRepo;
+use crate::store::{ItemRepo, ReadinessStatus};
 
 /// 검색 쿼리 파라미터 DTO (`GET /api/items/search?q=...&limit=...`)
 #[derive(Debug, Deserialize)]
@@ -37,25 +37,31 @@ pub async fn health_check() -> Json<serde_json::Value> {
     }))
 }
 
-/// Readiness 프로브 엔드포인트 (저장소 연결 및 `items` 스키마 준비 상태 검증)
+/// Readiness 프로브 엔드포인트 (초기 코퍼스 워밍업 완료 및 검색 엔진 준비 상태 검증)
 pub async fn readiness_check(State(repo): State<ItemRepo>) -> (StatusCode, Json<serde_json::Value>) {
     let timestamp = Timestamp::now().to_string();
-    match repo.health_check().await {
-        Ok(()) => (
+    match repo.readiness() {
+        ReadinessStatus::Ready { indexed_items } => (
             StatusCode::OK,
             Json(serde_json::json!({
                 "status": "ready",
                 "backend": repo.backend_name(),
+                "indexed_items": indexed_items,
                 "timestamp": timestamp,
             })),
         ),
-        Err(err) => {
-            tracing::warn!(error = %err, backend = repo.backend_name(), "readiness probe failed");
+        ReadinessStatus::WarmingUp { indexed_items } => {
+            tracing::warn!(
+                backend = repo.backend_name(),
+                indexed_items,
+                "readiness probe: search engine still warming up"
+            );
             (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(serde_json::json!({
-                    "status": "not_ready",
+                    "status": "warming_up",
                     "backend": repo.backend_name(),
+                    "indexed_items": indexed_items,
                     "timestamp": timestamp,
                 })),
             )

@@ -19,6 +19,7 @@ edition = "2021"
 [dependencies]
 domain = { path = "crates/domain" }
 search-core = { path = "crates/search-core" }
+grpc-service = { path = "crates/grpc-service" }
 axum = "0.8"
 tokio = { workspace = true }
 serde = { workspace = true }
@@ -34,6 +35,7 @@ thiserror = { workspace = true }
 [dev-dependencies]
 test-support = { path = "crates/test-support" }
 http-body-util = "0.1"
+tonic = "0.14"
 tower = { version = "0.5", features = ["util"] }
 
 [profile.release]

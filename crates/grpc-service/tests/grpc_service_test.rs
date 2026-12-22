@@ -1,16 +1,18 @@
 use std::sync::Arc;
+use std::time::Duration;
 
-use domain::error::AppError;
+use domain::{error::AppError, LoadTracker, WritePolicy};
 use grpc_service::{
     app_error_to_status, pb, pb::item_service_client::ItemServiceClient,
-    serve_grpc_with_listener, spawn_grpc_server, spawn_grpc_server_with_api_key,
+    serve_grpc_with_listener, spawn_grpc_server, spawn_grpc_server_with_config, GrpcServerConfig,
+    MAX_GRPC_MESSAGE_BYTES,
 };
 use search_core::SearchEngine;
 use test_support::fixtures::REAL_ARXIV_PAPERS;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use tonic::{metadata::MetadataValue, Code};
+use tonic::{metadata::MetadataValue, transport::Endpoint, Code};
 
 struct AbortOnDrop(JoinHandle<()>);
 
@@ -21,7 +23,7 @@ impl Drop for AbortOnDrop {
 }
 
 async fn connect_test_client() -> (ItemServiceClient<tonic::transport::Channel>, AbortOnDrop) {
-    let (addr, handle) = spawn_grpc_server(SearchEngine::new())
+    let (addr, handle) = spawn_grpc_server(SearchEngine::new(), WritePolicy::AllowAll)
         .await
         .expect("gRPC server binds");
     let client = ItemServiceClient::connect(format!("http://{addr}"))
@@ -144,7 +146,12 @@ async fn grpc_bm25_server_streaming_returns_ranked_results() {
     }
 
     assert_eq!(hits.len(), 2);
-    let top_title = hits[0].item.as_ref().expect("item field present").title.as_str();
+    let top_title = hits[0]
+        .item
+        .as_ref()
+        .expect("item field present")
+        .title
+        .as_str();
     assert_eq!(top_title, "Autonomous Science gRPC BM25 Engine");
     assert!(hits[0].score > hits[1].score);
 
@@ -189,8 +196,9 @@ async fn serve_grpc_handles_requests_and_graceful_shutdown() {
     let addr = listener.local_addr().unwrap();
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let cfg = GrpcServerConfig::new(WritePolicy::AllowAll, LoadTracker::new(64));
     let server_handle = tokio::spawn(async move {
-        serve_grpc_with_listener(listener, SearchEngine::new(), None, async move {
+        serve_grpc_with_listener(listener, SearchEngine::new(), cfg, async move {
             let _ = shutdown_rx.await;
         })
         .await
@@ -203,7 +211,7 @@ async fn serve_grpc_handles_requests_and_graceful_shutdown() {
             client = Some(c);
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        tokio::time::sleep(Duration::from_millis(15)).await;
     }
     let mut client = client.expect("connect to serve_grpc endpoint");
     let created = client
@@ -221,10 +229,11 @@ async fn serve_grpc_handles_requests_and_graceful_shutdown() {
 }
 
 #[tokio::test]
-async fn grpc_write_rpcs_enforce_api_key_authentication() {
-    let (addr, handle) = spawn_grpc_server_with_api_key(
+async fn grpc_write_rpcs_enforce_require_key_deny_all_and_allow_all() {
+    // 1. RequireKey policy
+    let (addr, handle) = spawn_grpc_server(
         SearchEngine::new(),
-        Some(Arc::from("grpc-secret-key")),
+        WritePolicy::RequireKey(Arc::from("grpc-secret-key")),
     )
     .await
     .expect("gRPC server binds");
@@ -233,7 +242,6 @@ async fn grpc_write_rpcs_enforce_api_key_authentication() {
         .await
         .expect("gRPC client connects");
 
-    // 1. CreateItem without key -> Unauthenticated
     let missing_err = client
         .create_item(pb::CreateItemRequest {
             title: "Unauthorized Write".to_string(),
@@ -243,7 +251,6 @@ async fn grpc_write_rpcs_enforce_api_key_authentication() {
         .expect_err("create without API key must fail");
     assert_eq!(missing_err.code(), Code::Unauthenticated);
 
-    // 2. CreateItem with wrong x-api-key -> Unauthenticated
     let mut wrong_req = tonic::Request::new(pb::CreateItemRequest {
         title: "Wrong Key Write".to_string(),
         content: "Must be rejected with wrong key".to_string(),
@@ -257,7 +264,6 @@ async fn grpc_write_rpcs_enforce_api_key_authentication() {
         .expect_err("create with wrong API key must fail");
     assert_eq!(wrong_err.code(), Code::Unauthenticated);
 
-    // 3. CreateItem with valid x-api-key -> succeeds
     let mut valid_create = tonic::Request::new(pb::CreateItemRequest {
         title: REAL_ARXIV_PAPERS[0].0.to_string(),
         content: REAL_ARXIV_PAPERS[0].1.to_string(),
@@ -271,7 +277,6 @@ async fn grpc_write_rpcs_enforce_api_key_authentication() {
         .expect("create with valid x-api-key succeeds")
         .into_inner();
 
-    // 4. Read RPCs remain open without API key
     let fetched = client
         .get_item(pb::GetItemRequest {
             id: created.id.clone(),
@@ -296,7 +301,6 @@ async fn grpc_write_rpcs_enforce_api_key_authentication() {
         .expect("search hit present");
     assert_eq!(first_hit.item.unwrap().id, created.id);
 
-    // 5. DeleteItem without API key -> Unauthenticated
     let del_missing = client
         .delete_item(pb::DeleteItemRequest {
             id: created.id.clone(),
@@ -305,7 +309,6 @@ async fn grpc_write_rpcs_enforce_api_key_authentication() {
         .expect_err("delete without API key must fail");
     assert_eq!(del_missing.code(), Code::Unauthenticated);
 
-    // 6. DeleteItem with authorization: Bearer -> succeeds
     let mut valid_delete = tonic::Request::new(pb::DeleteItemRequest {
         id: created.id.clone(),
     });
@@ -319,4 +322,321 @@ async fn grpc_write_rpcs_enforce_api_key_authentication() {
         .expect("delete with Bearer API key succeeds")
         .into_inner();
     assert!(deleted.deleted);
+
+    // 2. DenyAll policy (even on loopback 127.0.0.1:0)
+    let (deny_addr, deny_handle) = spawn_grpc_server(SearchEngine::new(), WritePolicy::DenyAll)
+        .await
+        .expect("deny-all gRPC server binds");
+    let _deny_server = AbortOnDrop(deny_handle);
+    let mut deny_client = ItemServiceClient::connect(format!("http://{deny_addr}"))
+        .await
+        .expect("connect deny-all server");
+
+    let deny_create = deny_client
+        .create_item(pb::CreateItemRequest {
+            title: "Blocked".to_string(),
+            content: "Loopback must still fail closed under DenyAll".to_string(),
+        })
+        .await
+        .expect_err("DenyAll rejects CreateItem");
+    assert_eq!(deny_create.code(), Code::Unauthenticated);
+
+    let deny_delete = deny_client
+        .delete_item(pb::DeleteItemRequest {
+            id: "00000000-0000-0000-0000-000000000000".to_string(),
+        })
+        .await
+        .expect_err("DenyAll rejects DeleteItem");
+    assert_eq!(deny_delete.code(), Code::Unauthenticated);
+
+    // Read RPCs remain allowed under DenyAll
+    let read_missing = deny_client
+        .get_item(pb::GetItemRequest {
+            id: "00000000-0000-0000-0000-000000000000".to_string(),
+        })
+        .await
+        .expect_err("read reaches store and returns NotFound");
+    assert_eq!(read_missing.code(), Code::NotFound);
+}
+
+#[tokio::test]
+async fn grpc_enforces_64kib_decode_limit_and_rif_admission() {
+    let engine = SearchEngine::new();
+    let (addr, handle) = spawn_grpc_server(engine.clone(), WritePolicy::AllowAll)
+        .await
+        .expect("gRPC server binds");
+    let _server = AbortOnDrop(handle);
+    let mut client = ItemServiceClient::connect(format!("http://{addr}"))
+        .await
+        .expect("connect");
+
+    // 1. >64 KiB request message rejected by tonic max_decoding_message_size
+    let oversized_err = client
+        .create_item(pb::CreateItemRequest {
+            title: "Oversized".to_string(),
+            content: "x".repeat(MAX_GRPC_MESSAGE_BYTES + 1024),
+        })
+        .await
+        .expect_err("oversized protobuf message must be rejected");
+    assert_eq!(oversized_err.code(), Code::OutOfRange);
+
+    // 2. Saturated LoadTracker (max_rif = 0) rejects with ResourceExhausted
+    let saturated_tracker = LoadTracker::new(0);
+    let cfg = GrpcServerConfig::new(WritePolicy::AllowAll, saturated_tracker.clone());
+    let (sat_addr, sat_handle) = spawn_grpc_server_with_config(SearchEngine::new(), cfg)
+        .await
+        .expect("saturated server binds");
+    let _sat_server = AbortOnDrop(sat_handle);
+    let mut sat_client = ItemServiceClient::connect(format!("http://{sat_addr}"))
+        .await
+        .expect("connect saturated");
+
+    let shed_err = sat_client
+        .get_item(pb::GetItemRequest {
+            id: "00000000-0000-0000-0000-000000000000".to_string(),
+        })
+        .await
+        .expect_err("saturated RIF must shed");
+    assert_eq!(shed_err.code(), Code::ResourceExhausted);
+    assert!(saturated_tracker.snapshot().shed_total >= 1);
+}
+
+#[tokio::test]
+async fn grpc_global_connection_semaphore_caps_concurrent_connections() {
+    let tracker = LoadTracker::new(16);
+    let mut cfg = GrpcServerConfig::new(WritePolicy::AllowAll, tracker);
+    cfg.max_connections = 1;
+    let (addr, handle) = spawn_grpc_server_with_config(SearchEngine::new(), cfg)
+        .await
+        .expect("bounded-conn gRPC server binds");
+    let _server = AbortOnDrop(handle);
+
+    let endpoint = Endpoint::from_shared(format!("http://{addr}")).unwrap();
+    let ch1 = endpoint.connect().await.expect("first connection accepted");
+    let mut c1 = ItemServiceClient::new(ch1.clone());
+    let _ = c1
+        .get_item(pb::GetItemRequest {
+            id: "00000000-0000-0000-0000-000000000000".to_string(),
+        })
+        .await;
+
+    // Second client connects into OS backlog; RPC cannot complete while ch1 holds the sole permit
+    let mut c2 = ItemServiceClient::new(endpoint.connect_lazy());
+    let blocked = tokio::time::timeout(
+        Duration::from_millis(150),
+        c2.get_item(pb::GetItemRequest {
+            id: "00000000-0000-0000-0000-000000000000".to_string(),
+        }),
+    )
+    .await;
+    assert!(
+        blocked.is_err(),
+        "second connection should wait in listen backlog while max_connections=1 is occupied"
+    );
+
+    // Dropping the first connection releases the permit and unblocks the second client
+    drop(c1);
+    drop(ch1);
+    let after_release = tokio::time::timeout(
+        Duration::from_secs(2),
+        c2.get_item(pb::GetItemRequest {
+            id: "00000000-0000-0000-0000-000000000000".to_string(),
+        }),
+    )
+    .await
+    .expect("second connection completes after permit release")
+    .expect_err("returns NotFound once admitted");
+    assert_eq!(after_release.code(), Code::NotFound);
+}
+
+#[tokio::test]
+async fn grpc_stalled_search_stream_releases_rif_and_emits_deadline_exceeded() {
+    let engine = SearchEngine::new();
+    for (title, content) in REAL_ARXIV_PAPERS {
+        domain::port::ItemRepository::create(
+            &engine,
+            domain::model::CreateItem {
+                title: (*title).to_string(),
+                content: (*content).to_string(),
+            },
+        )
+        .await
+        .expect("seed real arxiv paper");
+    }
+
+    let tracker = LoadTracker::new(8);
+    let mut cfg = GrpcServerConfig::new(WritePolicy::AllowAll, tracker.clone());
+    cfg.request_timeout = Duration::from_millis(250);
+    let (addr, handle) = spawn_grpc_server_with_config(engine, cfg)
+        .await
+        .expect("deadline server binds");
+    let _server = AbortOnDrop(handle);
+
+    // Shrink client HTTP/2 windows so real arXiv papers (~5 KiB) deterministically stall flow control
+    let channel = Endpoint::from_shared(format!("http://{addr}"))
+        .unwrap()
+        .initial_stream_window_size(Some(256))
+        .initial_connection_window_size(Some(512))
+        .connect()
+        .await
+        .expect("connect with tiny h2 window");
+    let mut client = ItemServiceClient::new(channel);
+
+    let mut stream = client
+        .search_items_stream(pb::SearchItemsRequest {
+            query: "quantum graph cubes".to_string(),
+            limit: 10,
+        })
+        .await
+        .expect("stream headers received")
+        .into_inner();
+
+    // ① Before deadline: flow-control stall keeps GuardedSearchStream alive (rif == 1)
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+        tracker.snapshot().rif,
+        1,
+        "stalled stream must hold its RIF slot before deadline"
+    );
+
+    // ② After deadline (without client reading): watcher timer releases RIF back to 0
+    tokio::time::sleep(Duration::from_millis(320)).await;
+    assert_eq!(
+        tracker.snapshot().rif,
+        0,
+        "deadline watcher must release RIF slot even while client stops reading"
+    );
+
+    // ③ When client finally drains, it receives DeadlineExceeded instead of silent EOF
+    let mut saw_deadline = false;
+    while let Some(res) = stream.message().await.transpose() {
+        match res {
+            Ok(_) => {}
+            Err(status) => {
+                assert_eq!(status.code(), Code::DeadlineExceeded);
+                saw_deadline = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_deadline,
+        "truncated stream must surface DeadlineExceeded rather than normal EOF"
+    );
+    assert_eq!(tracker.snapshot().rif, 0);
+}
+
+#[tokio::test]
+async fn grpc_completed_stream_does_not_false_positive_deadline_after_last_item() {
+    let engine = SearchEngine::new();
+    domain::port::ItemRepository::create(
+        &engine,
+        domain::model::CreateItem {
+            title: REAL_ARXIV_PAPERS[0].0.to_string(),
+            content: REAL_ARXIV_PAPERS[0].1.to_string(),
+        },
+    )
+    .await
+    .expect("seed 1 paper");
+
+    let tracker = LoadTracker::new(8);
+    let mut cfg = GrpcServerConfig::new(WritePolicy::AllowAll, tracker.clone());
+    cfg.request_timeout = Duration::from_millis(180);
+    let (addr, handle) = spawn_grpc_server_with_config(engine, cfg)
+        .await
+        .expect("server binds");
+    let _server = AbortOnDrop(handle);
+
+    let mut client = ItemServiceClient::connect(format!("http://{addr}"))
+        .await
+        .expect("connect");
+
+    let mut stream = client
+        .search_items_stream(pb::SearchItemsRequest {
+            query: "diphoton".to_string(),
+            limit: 5,
+        })
+        .await
+        .expect("stream opens")
+        .into_inner();
+
+    let first = stream.message().await.expect("first item ok");
+    assert!(first.is_some());
+    // Wait past deadline before reading EOF
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let eof = stream
+        .message()
+        .await
+        .expect("EOF after all items delivered must not report DeadlineExceeded");
+    assert!(eof.is_none());
+    assert_eq!(tracker.snapshot().rif, 0);
+}
+
+#[tokio::test]
+async fn serve_grpc_with_listener_bounds_drain_timeout_with_stalled_client() {
+    let engine = SearchEngine::new();
+    for (title, content) in REAL_ARXIV_PAPERS {
+        domain::port::ItemRepository::create(
+            &engine,
+            domain::model::CreateItem {
+                title: (*title).to_string(),
+                content: (*content).to_string(),
+            },
+        )
+        .await
+        .expect("seed real arxiv paper");
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let tracker = LoadTracker::new(8);
+    let mut cfg = GrpcServerConfig::new(WritePolicy::AllowAll, tracker.clone());
+    cfg.request_timeout = Duration::from_secs(10);
+    cfg.shutdown_drain_timeout = Duration::from_millis(250);
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_handle = tokio::spawn(async move {
+        serve_grpc_with_listener(listener, engine, cfg, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    let channel = Endpoint::from_shared(format!("http://{addr}"))
+        .unwrap()
+        .initial_stream_window_size(Some(256))
+        .initial_connection_window_size(Some(512))
+        .connect()
+        .await
+        .expect("connect with tiny h2 window");
+    let mut client = ItemServiceClient::new(channel);
+    let _stalled = client
+        .search_items_stream(pb::SearchItemsRequest {
+            query: "quantum graph cubes".to_string(),
+            limit: 10,
+        })
+        .await
+        .expect("stream headers received")
+        .into_inner();
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+        tracker.snapshot().rif,
+        1,
+        "stalled stream must hold RIF == 1 before standalone gRPC shutdown"
+    );
+
+    let started = std::time::Instant::now();
+    let _ = shutdown_tx.send(());
+    let res = tokio::time::timeout(Duration::from_secs(3), server_handle)
+        .await
+        .expect("standalone gRPC server must finish within drain timeout")
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    assert!(res.is_ok(), "standalone drain timeout must return Ok(()), got: {res:?}");
+    assert!(
+        elapsed >= Duration::from_millis(200) && elapsed < Duration::from_secs(2),
+        "expected ~250ms drain bound, elapsed={elapsed:?}"
+    );
 }
