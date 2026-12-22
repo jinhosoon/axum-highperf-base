@@ -1,6 +1,6 @@
 use rust_api::{
     domain::model::{CreateItem, UpdateItem},
-    AppConfig, ItemRepo, SearchEngine,
+    AppConfig, ItemRepo, ReadinessStatus, SearchEngine,
 };
 use test_support::fixtures::REAL_ARXIV_PAPERS;
 
@@ -32,4 +32,19 @@ async fn item_repo_wrapper_delegates_to_search_engine() {
         .await
         .unwrap();
     assert_eq!(updated.content.as_str(), REAL_ARXIV_PAPERS[0].1);
+
+    assert_eq!(
+        bounded_repo.readiness(),
+        ReadinessStatus::Ready { indexed_items: 1 }
+    );
+    bounded_repo.set_ready(false);
+    assert_eq!(
+        bounded_repo.readiness(),
+        ReadinessStatus::WarmingUp { indexed_items: 1 }
+    );
+    bounded_repo.set_ready(true);
+    assert_eq!(
+        bounded_repo.readiness(),
+        ReadinessStatus::Ready { indexed_items: 1 }
+    );
 }
