@@ -1,11 +1,12 @@
 use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use domain::{LoadTracker, WritePolicy};
 use grpc_service::{
     GrpcServerConfig, DEFAULT_GRPC_MAX_CONCURRENCY, DEFAULT_GRPC_MAX_CONCURRENT_STREAMS,
-    DEFAULT_GRPC_MAX_CONNECTIONS,
+    DEFAULT_GRPC_MAX_CONNECTIONS, DEFAULT_GRPC_SHUTDOWN_DRAIN_TIMEOUT,
 };
 use search_core::{SearchEngine, DEFAULT_MAX_ITEMS};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -113,11 +114,17 @@ async fn main() -> ExitCode {
         DEFAULT_GRPC_MAX_CONCURRENT_STREAMS as usize,
         1_024,
     ) as u32;
+    let shutdown_drain_timeout_secs = parse_bounded_usize(
+        std::env::var("SHUTDOWN_DRAIN_TIMEOUT_SECS").ok().as_deref(),
+        DEFAULT_GRPC_SHUTDOWN_DRAIN_TIMEOUT.as_secs() as usize,
+        300,
+    ) as u64;
 
     let engine = SearchEngine::with_max_items(max_items);
     let mut grpc_cfg = GrpcServerConfig::new(write_policy.clone(), LoadTracker::new(max_concurrency));
     grpc_cfg.max_connections = max_connections;
     grpc_cfg.max_concurrent_streams = max_concurrent_streams;
+    grpc_cfg.shutdown_drain_timeout = Duration::from_secs(shutdown_drain_timeout_secs);
 
     tracing::info!(
         max_items,

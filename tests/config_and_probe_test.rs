@@ -78,6 +78,22 @@ fn parse_bool_flag_and_grpc_limits_enforce_fail_closed_defaults() {
 
     assert_eq!(AppConfig::parse_grpc_max_connections(None), 32);
     assert_eq!(AppConfig::parse_grpc_max_connections(Some("0")), 32);
+    assert_eq!(
+        AppConfig::parse_shutdown_drain_timeout(None),
+        Duration::from_secs(15)
+    );
+    assert_eq!(
+        AppConfig::parse_shutdown_drain_timeout(Some("0")),
+        Duration::from_secs(15)
+    );
+    assert_eq!(
+        AppConfig::parse_shutdown_drain_timeout(Some("500")),
+        Duration::from_secs(15)
+    );
+    assert_eq!(
+        AppConfig::parse_shutdown_drain_timeout(Some("20")),
+        Duration::from_secs(20)
+    );
     assert_eq!(AppConfig::parse_grpc_max_connections(Some("99999")), 32);
     assert_eq!(AppConfig::parse_grpc_max_connections(Some("64")), 64);
 

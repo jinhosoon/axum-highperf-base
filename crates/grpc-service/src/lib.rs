@@ -50,6 +50,9 @@ pub const DEFAULT_GRPC_MAX_CONCURRENT_STREAMS: u32 = 16;
 /// gRPC 기본 전역 RIF 상한 (단독 실행 시 기본값; 통합 모드에서는 REST와 단일 `LoadTracker` 공유)
 pub const DEFAULT_GRPC_MAX_CONCURRENCY: usize = 1024;
 
+/// gRPC Graceful shutdown drain 기본 시간 상한 (요청 타임아웃 10s 초과, K8s `terminationGracePeriodSeconds: 30` 미만)
+pub const DEFAULT_GRPC_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+
 const SECONDS_IN_HOUR: u64 = 60 * 60;
 const SECONDS_IN_MINUTE: u64 = 60;
 const MAX_GRPC_TIMEOUT_VALUE_DIGITS: usize = 8;
@@ -60,6 +63,7 @@ pub struct GrpcServerConfig {
     pub write_policy: WritePolicy,
     pub load_tracker: LoadTracker,
     pub request_timeout: Duration,
+    pub shutdown_drain_timeout: Duration,
     pub max_decoding_message_size: usize,
     pub max_connections: usize,
     pub max_concurrent_streams: u32,
@@ -71,6 +75,7 @@ impl GrpcServerConfig {
             write_policy,
             load_tracker,
             request_timeout: DEFAULT_GRPC_TIMEOUT,
+            shutdown_drain_timeout: DEFAULT_GRPC_SHUTDOWN_DRAIN_TIMEOUT,
             max_decoding_message_size: MAX_GRPC_MESSAGE_BYTES,
             max_connections: DEFAULT_GRPC_MAX_CONNECTIONS,
             max_concurrent_streams: DEFAULT_GRPC_MAX_CONCURRENT_STREAMS,
@@ -539,6 +544,7 @@ where
     IE: Into<Box<dyn Error + Send + Sync>>,
     F: std::future::Future<Output = ()> + Send + 'static,
 {
+    let drain_timeout = config.shutdown_drain_timeout;
     let max_streams = config.max_concurrent_streams.max(1);
     let service = ItemServiceServer::new(GrpcItemService::new(
         engine,
@@ -548,14 +554,45 @@ where
     ))
     .max_decoding_message_size(config.max_decoding_message_size);
 
-    Server::builder()
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let server_fut = Server::builder()
         .timeout(config.request_timeout)
         .max_concurrent_streams(Some(max_streams))
         .concurrency_limit_per_connection(max_streams as usize)
         .add_service(service)
-        .serve_with_incoming_shutdown(incoming, shutdown)
-        .await?;
-    Ok(())
+        .serve_with_incoming_shutdown(incoming, async move {
+            if !*shutdown_rx.borrow() {
+                let _ = shutdown_rx.changed().await;
+            }
+        });
+    tokio::pin!(server_fut);
+    tokio::pin!(shutdown);
+
+    tokio::select! {
+        res = &mut server_fut => {
+            res?;
+            return Ok(());
+        }
+        _ = &mut shutdown => {
+            let _ = shutdown_tx.send(true);
+        }
+    }
+
+    match tokio::time::timeout(drain_timeout, &mut server_fut).await {
+        Ok(res) => {
+            res?;
+            Ok(())
+        }
+        Err(_) => {
+            tracing::warn!(
+                drain_timeout_ms = drain_timeout.as_millis() as u64,
+                "gRPC graceful shutdown drain timed out; aborting remaining server future"
+            );
+            // `server_fut`가 드롭되면서 accept 루프는 정리되지만, tonic 내부에서 별도로 spawn된
+            // 개별 연결 태스크는 abort/drop으로 즉시 죽지 않으며 `main` 반환 시 런타임과 함께 정리됩니다.
+            Ok(())
+        }
+    }
 }
 
 /// Runs the gRPC server on `bind_addr` with explicit `GrpcServerConfig` and graceful shutdown.

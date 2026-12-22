@@ -147,6 +147,7 @@ where
         let engine = repo.as_search_engine().clone();
         let mut grpc_cfg = GrpcServerConfig::new(write_policy, shared_tracker);
         grpc_cfg.request_timeout = Duration::from_secs(config.request_timeout_secs);
+        grpc_cfg.shutdown_drain_timeout = config.shutdown_drain_timeout;
         grpc_cfg.max_connections = config.grpc_max_connections;
         grpc_cfg.max_concurrent_streams = config.grpc_max_concurrent_streams;
         tokio::spawn(async move {
@@ -268,37 +269,80 @@ where
         }
     }
 
-    if !http_done {
-        match http_task.await {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                if failure.is_none() {
-                    failure = Some(err);
+    let drain_timeout = config.shutdown_drain_timeout;
+    let http_abort = http_task.abort_handle();
+    let grpc_abort = grpc_task.as_ref().map(|t| t.abort_handle());
+
+    // HTTP와 gRPC를 병렬로 함께 기다리며 둘을 합친 전체 drain 대기에 단일 시간 상한을 적용합니다.
+    let drain_fut = async {
+        let http_fut = async {
+            if !http_done {
+                Some(http_task.await)
+            } else {
+                None
+            }
+        };
+        let grpc_fut = async {
+            if !grpc_done {
+                match grpc_task {
+                    Some(task) => Some(task.await),
+                    None => None,
+                }
+            } else {
+                None
+            }
+        };
+        tokio::join!(http_fut, grpc_fut)
+    };
+
+    match tokio::time::timeout(drain_timeout, drain_fut).await {
+        Ok((http_res, grpc_res)) => {
+            if let Some(res) = http_res {
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        if failure.is_none() {
+                            failure = Some(err);
+                        }
+                    }
+                    Err(join_err) => {
+                        if failure.is_none() {
+                            failure = Some(Box::new(join_err));
+                        }
+                    }
                 }
             }
-            Err(join_err) => {
-                if failure.is_none() {
-                    failure = Some(Box::new(join_err));
+            if let Some(res) = grpc_res {
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        if failure.is_none() {
+                            failure = Some(err);
+                        }
+                    }
+                    Err(join_err) => {
+                        if failure.is_none() {
+                            failure = Some(Box::new(join_err));
+                        }
+                    }
                 }
             }
         }
-    }
-
-    if !grpc_done {
-        if let Some(task) = grpc_task {
-            match task.await {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    if failure.is_none() {
-                        failure = Some(err);
-                    }
-                }
-                Err(join_err) => {
-                    if failure.is_none() {
-                        failure = Some(Box::new(join_err));
-                    }
+        Err(_) => {
+            tracing::warn!(
+                drain_timeout_ms = drain_timeout.as_millis() as u64,
+                "Graceful shutdown drain timed out; aborting remaining server tasks"
+            );
+            if !http_done {
+                http_abort.abort();
+            }
+            if !grpc_done {
+                if let Some(abort) = grpc_abort {
+                    abort.abort();
                 }
             }
+            // 참고: axum/tonic 내부에서 연결 태스크는 별도로 spawn되어 서버 태스크 abort()로
+            // 즉시 죽지 않지만, `main`이 반환되면 Tokio 런타임과 함께 정리됩니다.
         }
     }
 

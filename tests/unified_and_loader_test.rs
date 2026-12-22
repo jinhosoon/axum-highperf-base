@@ -64,6 +64,7 @@ async fn readiness_gate_returns_503_while_warming_up_and_200_after_jsonl_load() 
         max_concurrency: 64,
         max_in_memory_items: 1_000,
         request_timeout_secs: 5,
+        shutdown_drain_timeout: Duration::from_secs(15),
     };
     let app = create_router(repo.clone(), &cfg, WritePolicy::AllowAll);
 
@@ -180,6 +181,7 @@ async fn unified_single_process_shares_search_engine_across_rest_and_grpc() {
         max_concurrency: 128,
         max_in_memory_items: 1_000,
         request_timeout_secs: 5,
+        shutdown_drain_timeout: Duration::from_secs(15),
     };
 
     let repo = ItemRepo::in_memory_with_max_items(cfg.max_in_memory_items);
@@ -317,6 +319,7 @@ async fn unified_server_shares_single_load_tracker_across_rest_and_grpc() {
         max_concurrency: 16,
         max_in_memory_items: 100,
         request_timeout_secs: 5,
+        shutdown_drain_timeout: Duration::from_secs(15),
     };
 
     let repo = ItemRepo::in_memory_with_max_items(cfg.max_in_memory_items);
@@ -399,6 +402,7 @@ async fn warmup_write_gate_rejects_only_writes_and_keeps_reads_and_health_open()
         max_concurrency: 64,
         max_in_memory_items: 100,
         request_timeout_secs: 5,
+        shutdown_drain_timeout: Duration::from_secs(15),
     };
     let app = create_router(repo.clone(), &cfg, cfg.write_policy());
 
@@ -537,6 +541,7 @@ async fn serve_unified_returns_err_and_closes_both_listeners_on_loader_failure()
         max_concurrency: 64,
         max_in_memory_items: 100,
         request_timeout_secs: 5,
+        shutdown_drain_timeout: Duration::from_secs(15),
     };
 
     let repo = ItemRepo::in_memory();
@@ -598,6 +603,7 @@ async fn serve_unified_aborts_in_progress_loader_and_returns_ok_on_shutdown() {
         max_concurrency: 64,
         max_in_memory_items: 5_000,
         request_timeout_secs: 5,
+        shutdown_drain_timeout: Duration::from_secs(15),
     };
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -642,6 +648,7 @@ async fn serve_unified_from_config_fails_when_grpc_port_is_occupied() {
         max_concurrency: 64,
         max_in_memory_items: 100,
         request_timeout_secs: 5,
+        shutdown_drain_timeout: Duration::from_secs(15),
     };
 
     let res = rust_api::serve_unified_from_config(
@@ -682,6 +689,7 @@ async fn serve_unified_propagates_early_grpc_error_and_closes_http_listener() {
         max_concurrency: 64,
         max_in_memory_items: 100,
         request_timeout_secs: 5,
+        shutdown_drain_timeout: Duration::from_secs(15),
     };
 
     // Custom incoming stream yields a fatal IO error after a brief delay so HTTP is already serving
@@ -725,5 +733,277 @@ async fn serve_unified_propagates_early_grpc_error_and_closes_http_listener() {
     assert!(
         tokio::net::TcpStream::connect(http_addr).await.is_err(),
         "HTTP listener must be closed after early gRPC termination"
+    );
+}
+
+async fn query_probe_json(http_addr: std::net::SocketAddr) -> Value {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(http_addr).await.unwrap();
+    stream
+        .write_all(
+            format!("GET /internal/probe HTTP/1.1\r\nHost: {http_addr}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).await.unwrap();
+    let body = raw.split("\r\n\r\n").nth(1).unwrap();
+    serde_json::from_str(body).unwrap()
+}
+
+async fn seed_real_arxiv(repo: &ItemRepo) {
+    for (title, content) in REAL_ARXIV_PAPERS {
+        repo.create(rust_api::domain::model::CreateItem {
+            title: (*title).to_string(),
+            content: (*content).to_string(),
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn serve_unified_drain_timeout_returns_ok_on_external_shutdown_with_stalled_grpc_client() {
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let grpc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let grpc_addr = grpc_listener.local_addr().unwrap();
+
+    let repo = ItemRepo::in_memory_with_max_items(100);
+    seed_real_arxiv(&repo).await;
+
+    let drain_timeout = Duration::from_millis(250);
+    let cfg = AppConfig {
+        host: "127.0.0.1".to_string(),
+        port: http_addr.port(),
+        grpc_host: "127.0.0.1".to_string(),
+        grpc_port: Some(grpc_addr.port()),
+        grpc_max_connections: 32,
+        grpc_max_concurrent_streams: 16,
+        initial_corpus_jsonl: None,
+        allowed_origins: vec![],
+        api_key: None,
+        allow_unauthenticated_writes: true,
+        max_concurrency: 16,
+        max_in_memory_items: 100,
+        request_timeout_secs: 10,
+        shutdown_drain_timeout: drain_timeout,
+    };
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_handle = tokio::spawn(async move {
+        serve_unified(http_listener, Some(grpc_listener), repo, &cfg, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    // Shrink HTTP/2 stream/connection windows so the real arXiv stream stalls deterministically
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{grpc_addr}"))
+        .unwrap()
+        .initial_stream_window_size(Some(256))
+        .initial_connection_window_size(Some(512))
+        .connect()
+        .await
+        .unwrap();
+    let mut client = ItemServiceClient::new(channel);
+    let _stalled_stream = client
+        .search_items_stream(GrpcRequest::new(SearchItemsRequest {
+            query: "quantum graph cubes".to_string(),
+            limit: 10,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+
+    // Assert the stream is genuinely stalled on the server before triggering shutdown
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let probe = query_probe_json(http_addr).await;
+    assert_eq!(
+        probe["rif"].as_u64().unwrap(),
+        1,
+        "stalled gRPC stream must hold RIF == 1 before shutdown"
+    );
+
+    let shutdown_started = std::time::Instant::now();
+    let _ = shutdown_tx.send(());
+    let res = tokio::time::timeout(Duration::from_secs(3), server_handle)
+        .await
+        .expect("serve_unified must finish within drain timeout even with stalled client")
+        .unwrap();
+    let elapsed = shutdown_started.elapsed();
+
+    assert!(
+        res.is_ok(),
+        "external shutdown exceeding drain timeout must still return Ok(()), got: {res:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(200) && elapsed < Duration::from_secs(2),
+        "expected drain to hit ~250ms timeout bound, elapsed={elapsed:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn serve_unified_drain_timeout_preserves_err_on_loader_failure_with_stalled_grpc_client() {
+    let fifo_path = temp_jsonl_path("stalled_loader_fifo");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo_path)
+        .status()
+        .expect("mkfifo must succeed on unix");
+    assert!(status.success());
+
+    // Open FIFO read+write so open() does not block and loader blocks waiting for input
+    let mut fifo_writer = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&fifo_path)
+        .unwrap();
+
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let grpc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let grpc_addr = grpc_listener.local_addr().unwrap();
+
+    let repo = ItemRepo::in_memory_with_max_items(100);
+    seed_real_arxiv(&repo).await;
+
+    let drain_timeout = Duration::from_millis(250);
+    let cfg = AppConfig {
+        host: "127.0.0.1".to_string(),
+        port: http_addr.port(),
+        grpc_host: "127.0.0.1".to_string(),
+        grpc_port: Some(grpc_addr.port()),
+        grpc_max_connections: 32,
+        grpc_max_concurrent_streams: 16,
+        initial_corpus_jsonl: Some(fifo_path.clone()),
+        allowed_origins: vec![],
+        api_key: None,
+        allow_unauthenticated_writes: true,
+        max_concurrency: 16,
+        max_in_memory_items: 100,
+        request_timeout_secs: 10,
+        shutdown_drain_timeout: drain_timeout,
+    };
+
+    let server_handle = tokio::spawn(async move {
+        serve_unified(
+            http_listener,
+            Some(grpc_listener),
+            repo,
+            &cfg,
+            std::future::pending(),
+        )
+        .await
+    });
+
+    // Attach a stalled gRPC reader while the corpus loader is waiting on the FIFO
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{grpc_addr}"))
+        .unwrap()
+        .initial_stream_window_size(Some(256))
+        .initial_connection_window_size(Some(512))
+        .connect()
+        .await
+        .unwrap();
+    let mut client = ItemServiceClient::new(channel);
+    let _stalled_stream = client
+        .search_items_stream(GrpcRequest::new(SearchItemsRequest {
+            query: "quantum graph cubes".to_string(),
+            limit: 10,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let probe = query_probe_json(http_addr).await;
+    assert_eq!(
+        probe["rif"].as_u64().unwrap(),
+        1,
+        "stalled gRPC stream must hold RIF == 1 before loader failure"
+    );
+
+    // Trigger deterministic corpus parse failure now that the gRPC client is stalled
+    let fail_started = std::time::Instant::now();
+    {
+        use std::io::Write;
+        fifo_writer.write_all(b"{invalid json}\n").unwrap();
+        fifo_writer.flush().unwrap();
+    }
+    drop(fifo_writer);
+
+    let res = tokio::time::timeout(Duration::from_secs(3), server_handle)
+        .await
+        .expect("serve_unified must finish within drain timeout on loader failure")
+        .unwrap();
+    let elapsed = fail_started.elapsed();
+    let _ = std::fs::remove_file(&fifo_path);
+
+    let err = res.expect_err("loader failure must preserve original Err even after drain timeout");
+    assert!(
+        err.to_string().contains("Invalid JSON"),
+        "expected original loader BadRequest error, got: {err}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(200) && elapsed < Duration::from_secs(2),
+        "expected drain to hit ~250ms timeout bound, elapsed={elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn serve_unified_exits_immediately_without_waiting_for_drain_timeout_when_idle() {
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let grpc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let grpc_addr = grpc_listener.local_addr().unwrap();
+
+    let cfg = AppConfig {
+        host: "127.0.0.1".to_string(),
+        port: http_addr.port(),
+        grpc_host: "127.0.0.1".to_string(),
+        grpc_port: Some(grpc_addr.port()),
+        grpc_max_connections: 32,
+        grpc_max_concurrent_streams: 16,
+        initial_corpus_jsonl: None,
+        allowed_origins: vec![],
+        api_key: None,
+        allow_unauthenticated_writes: true,
+        max_concurrency: 16,
+        max_in_memory_items: 100,
+        request_timeout_secs: 10,
+        shutdown_drain_timeout: Duration::from_secs(10),
+    };
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_handle = tokio::spawn(async move {
+        serve_unified(
+            http_listener,
+            Some(grpc_listener),
+            ItemRepo::in_memory(),
+            &cfg,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+        )
+        .await
+    });
+
+    // Verify server is up and then close client cleanly so no stalled connections remain
+    let probe = query_probe_json(http_addr).await;
+    assert_eq!(probe["rif"].as_u64().unwrap(), 0);
+
+    let started = std::time::Instant::now();
+    let _ = shutdown_tx.send(());
+    let res = tokio::time::timeout(Duration::from_secs(3), server_handle)
+        .await
+        .expect("idle server must exit quickly")
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    assert!(res.is_ok());
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "idle server must not wait for 10s drain timeout, elapsed={elapsed:?}"
     );
 }

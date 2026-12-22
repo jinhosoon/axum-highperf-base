@@ -571,3 +571,72 @@ async fn grpc_completed_stream_does_not_false_positive_deadline_after_last_item(
     assert!(eof.is_none());
     assert_eq!(tracker.snapshot().rif, 0);
 }
+
+#[tokio::test]
+async fn serve_grpc_with_listener_bounds_drain_timeout_with_stalled_client() {
+    let engine = SearchEngine::new();
+    for (title, content) in REAL_ARXIV_PAPERS {
+        domain::port::ItemRepository::create(
+            &engine,
+            domain::model::CreateItem {
+                title: (*title).to_string(),
+                content: (*content).to_string(),
+            },
+        )
+        .await
+        .expect("seed real arxiv paper");
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let tracker = LoadTracker::new(8);
+    let mut cfg = GrpcServerConfig::new(WritePolicy::AllowAll, tracker.clone());
+    cfg.request_timeout = Duration::from_secs(10);
+    cfg.shutdown_drain_timeout = Duration::from_millis(250);
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_handle = tokio::spawn(async move {
+        serve_grpc_with_listener(listener, engine, cfg, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    let channel = Endpoint::from_shared(format!("http://{addr}"))
+        .unwrap()
+        .initial_stream_window_size(Some(256))
+        .initial_connection_window_size(Some(512))
+        .connect()
+        .await
+        .expect("connect with tiny h2 window");
+    let mut client = ItemServiceClient::new(channel);
+    let _stalled = client
+        .search_items_stream(pb::SearchItemsRequest {
+            query: "quantum graph cubes".to_string(),
+            limit: 10,
+        })
+        .await
+        .expect("stream headers received")
+        .into_inner();
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+        tracker.snapshot().rif,
+        1,
+        "stalled stream must hold RIF == 1 before standalone gRPC shutdown"
+    );
+
+    let started = std::time::Instant::now();
+    let _ = shutdown_tx.send(());
+    let res = tokio::time::timeout(Duration::from_secs(3), server_handle)
+        .await
+        .expect("standalone gRPC server must finish within drain timeout")
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    assert!(res.is_ok(), "standalone drain timeout must return Ok(()), got: {res:?}");
+    assert!(
+        elapsed >= Duration::from_millis(200) && elapsed < Duration::from_secs(2),
+        "expected ~250ms drain bound, elapsed={elapsed:?}"
+    );
+}
