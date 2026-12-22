@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use domain::{error::AppError, LoadTracker, WritePolicy};
 use grpc_service::{
-    app_error_to_status, pb, pb::item_service_client::ItemServiceClient,
+    app_error_to_status, pb, pb::item_service_client::ItemServiceClient, serve_grpc,
     serve_grpc_with_listener, spawn_grpc_server, spawn_grpc_server_with_config, GrpcServerConfig,
     MAX_GRPC_MESSAGE_BYTES,
 };
@@ -639,4 +639,111 @@ async fn serve_grpc_with_listener_bounds_drain_timeout_with_stalled_client() {
         elapsed >= Duration::from_millis(200) && elapsed < Duration::from_secs(2),
         "expected ~250ms drain bound, elapsed={elapsed:?}"
     );
+}
+
+#[tokio::test]
+async fn grpc_max_connection_age_reclaims_stalled_connection_slot() {
+    let engine = SearchEngine::new();
+    for (title, content) in REAL_ARXIV_PAPERS {
+        domain::port::ItemRepository::create(
+            &engine,
+            domain::model::CreateItem {
+                title: (*title).to_string(),
+                content: (*content).to_string(),
+            },
+        )
+        .await
+        .expect("seed real arxiv paper");
+    }
+
+    let tracker = LoadTracker::new(8);
+    let mut cfg = GrpcServerConfig::new(WritePolicy::AllowAll, tracker.clone());
+    cfg.max_connections = 1;
+    cfg.max_connection_age = Duration::from_millis(120);
+    cfg.max_connection_age_grace = Duration::from_millis(80);
+    cfg.request_timeout = Duration::from_secs(10);
+
+    let (addr, handle) = spawn_grpc_server_with_config(engine, cfg)
+        .await
+        .expect("bounded-age server binds");
+    let _server = AbortOnDrop(handle);
+
+    let endpoint = Endpoint::from_shared(format!("http://{addr}")).unwrap();
+    let ch1 = endpoint
+        .clone()
+        .initial_stream_window_size(Some(256))
+        .initial_connection_window_size(Some(512))
+        .connect()
+        .await
+        .expect("client1 connects");
+    let mut c1 = ItemServiceClient::new(ch1.clone());
+    let _stalled = c1
+        .search_items_stream(pb::SearchItemsRequest {
+            query: "quantum graph cubes".to_string(),
+            limit: 10,
+        })
+        .await
+        .expect("stream headers received")
+        .into_inner();
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        tracker.snapshot().rif,
+        1,
+        "client1 must hold both RIF slot and the sole connection permit"
+    );
+
+    // Without dropping client1, client2 succeeds once age + grace (~200ms) force-closes client1
+    let mut c2 = ItemServiceClient::new(endpoint.connect_lazy());
+    let err = tokio::time::timeout(
+        Duration::from_secs(2),
+        c2.get_item(pb::GetItemRequest {
+            id: "00000000-0000-0000-0000-000000000000".to_string(),
+        }),
+    )
+    .await
+    .expect("client2 must succeed after max_connection_age + grace reclaims permit")
+    .expect_err("returns NotFound once admitted");
+    assert_eq!(err.code(), Code::NotFound);
+}
+
+#[tokio::test]
+async fn serve_grpc_binds_localhost_hostname() {
+    let probe = TcpListener::bind("localhost:0").await.unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let cfg = GrpcServerConfig::new(WritePolicy::AllowAll, LoadTracker::new(8));
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let bind_addr = format!("localhost:{port}");
+    let handle = tokio::spawn(async move {
+        serve_grpc(bind_addr, SearchEngine::new(), cfg, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    let mut client = None;
+    for _ in 0..50 {
+        if let Ok(c) = ItemServiceClient::connect(format!("http://localhost:{port}")).await {
+            client = Some(c);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut client = client.expect("connect to gRPC bound with localhost hostname");
+    let err = client
+        .get_item(pb::GetItemRequest {
+            id: "00000000-0000-0000-0000-000000000000".to_string(),
+        })
+        .await
+        .expect_err("NotFound expected");
+    assert_eq!(err.code(), Code::NotFound);
+
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(3), handle)
+        .await
+        .expect("localhost gRPC shuts down cleanly")
+        .unwrap()
+        .unwrap();
 }

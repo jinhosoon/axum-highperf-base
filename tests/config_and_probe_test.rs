@@ -57,14 +57,11 @@ fn parse_optional_port_and_path_handle_empty_zero_and_valid_inputs() {
     );
 
     let mut cfg = AppConfig::from_env();
-    cfg.grpc_host = "127.0.0.1".to_string();
+    cfg.grpc_host = "localhost".to_string();
     cfg.grpc_port = Some(50051);
-    assert_eq!(
-        cfg.grpc_socket_addr().unwrap().unwrap().to_string(),
-        "127.0.0.1:50051"
-    );
+    assert_eq!(cfg.grpc_bind_addr().as_deref(), Some("localhost:50051"));
     cfg.grpc_port = None;
-    assert!(cfg.grpc_socket_addr().is_none());
+    assert!(cfg.grpc_bind_addr().is_none());
 }
 
 #[test]

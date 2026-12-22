@@ -58,37 +58,42 @@ Arch Linux 환경에서 `release` 프로파일(`opt-level = 3`, `lto = true`, `c
 | **고동시성 R/W (32 tasks, 80% R / 20% W)** | 단일 `RwLock<HashMap>`: `3,400,395 ops/sec` | **64-Shard `RwLock`**: **`15,055,618 ops/sec`** | **4.43x higher throughput** |
 | **HTTP Router E2E (`GET /health`)** | — | **`463,319.2 RPS`** | `p50=2.0 µs`, `p99=2.3 µs` |
 | **HTTP Router E2E (`GET /api/items/search`)** | — | **`5,853.1 RPS`** (10,000건 대상) | `p50=169.9 µs`, `p99=180.3 µs` |
-| **릴리스 바이너리 크기** | `2.0 MB` (REST 단독) | **`3.65 MiB`** (`3,825,424 bytes`, `3.83 MB`, REST + Tonic gRPC 통합 단일 바이너리) | LTO + `strip = true` |
+| **릴리스 바이너리 크기** | `2.0 MB` (REST 단독) | **`3.67 MiB`** (`3,844,640 bytes`, `3.84 MB`, REST + Tonic gRPC 통합 단일 바이너리) | LTO + `strip = true` |
 
 ![Benchmark Result](docs/images/benchmark-result.png)
 
-### 200,000건 실제 arXiv 논문(`arxiv-200k.jsonl`, 186 MB) 단일 프로세스 실측 (Step 1-B, R5 분석기 반영 후 재측정)
+### 200,000건 실제 arXiv 논문(`arxiv-200k.jsonl`, 186 MB) 단일 프로세스 코어 고정 실측 (Step 1-B, `b7f31b1`)
 
-> **측정 환경 & 한계 선제 명시**: `6-core / 15.5 GiB` 단일 호스트 Co-located (`fortio 1.77` `-c 16 -qps 0 -t 10s` 3회 중앙값 + `grpc-load-driver` + 통합 `rust-api` REST `:18082` & gRPC `:50052` 동시 리스닝). `InvertedIndex`는 단일 `RwLock` 구조이므로 읽기 위주 워크로드에서는 빠르지만, 20만 건 규모에서 고빈도 동시 쓰기(Write)가 섞이면 쓰기 락 경합이 발생합니다. **또한 `arxiv-200k.jsonl`은 기본 `k8s/deployment.yaml` 메모리 제한(`128Mi`) 및 기본 `MAX_IN_MEMORY_ITEMS=50000`에 들어가지 않습니다**(`~387–396 MB` RSS, `MAX_IN_MEMORY_ITEMS >= 200000` 필요).
+> **측정 환경 & 한계 선제 명시**: `6-core / 15.5 GiB` 단일 호스트 Co-located (`scaling_governor=performance`, 커밋 `b7f31b1` · 코드 `4f986e7`, 서버 `taskset -c 0-3`, `fortio 1.77` `--cpuset-cpus=4-5` `-r 0.00001` (`10 µs` 히스토그램 해상도) `-c 16 -qps 0 -t 10s`, `grpc-load-driver` `taskset -c 4-5`; 각 조건 **첫 회 폐기 후 7회 측정** 중앙값 · min–max · IQR). `InvertedIndex`는 단일 `RwLock` 구조이므로 20만 건 규모에서 고빈도 동시 쓰기(Write)가 섞이면 쓰기 락 경합이 발생합니다. **저장소가 Pod별 인메모리이므로 `replicas >= 2`이면 쓰기가 한 Pod에만 반영되고 Pod 교체 시 사라집니다.** 또한 `arxiv-200k.jsonl`은 기본 `k8s/deployment.yaml` 메모리 제한(`128Mi`) 및 기본 `MAX_IN_MEMORY_ITEMS=50000`에 들어가지 않으므로 20만 건 단일 Pod 예제는 [deploy/arxiv-200k/deployment.yaml](deploy/arxiv-200k/deployment.yaml)로 분리했습니다 (`docker run --read-only --memory=768m --cpus=2`에서 `/ready 200` (`5,795 ms`), 프로세스 `VmHWM 396,312 kB` (`387.02 MiB`), cgroup `memory.peak 569.66 MiB` (`383.4 MiB / 768 MiB`) 확인, **실제 Kubernetes 클러스터에서는 미검증**).
 
-- **스트리밍 기동 적재 (`INITIAL_CORPUS_JSONL`)**: `/health` **`15.17 ms`** 즉시 기동 (`/ready` `503 warming_up` 확인) → **200,000건 적재 완료 `5.742 s` (`34,831.07 docs/sec`)** → `/ready` `200 ready` 자동 개방
-- **프로세스 메모리 (`VmRSS` / `VmHWM`)**: 20만 건 색인 직후 **`387.16 MB`**, 370만+ REST/gRPC 요청 부하 직후 **`396.06 MB`** (`AsyncReadExt::take(128 KiB + 1)`로 개행 없는 초대형 라인도 버퍼링 전 차단)
+- **스트리밍 기동 적재 (`INITIAL_CORPUS_JSONL`, 서버 4코어 `0-3` 고정)**: `/health` **`11.16 ms`** 즉시 기동 (`/ready` `503 warming_up` 확인) → **200,000건 적재 완료 `4.921 s` (`40,642.15 docs/sec`)** → `/ready` `200 ready` 자동 개방
+- **프로세스 메모리 (`VmRSS` / `VmHWM`)**: 20만 건 색인 직후 **`389.84 MB`**, 전체 REST/gRPC 부하 직후 **`396.23 MB`** (`AsyncReadExt::take(128 KiB + 1)`로 개행 없는 초대형 라인도 버퍼링 전 차단)
 
-| 200,000건 arXiv 워크로드 (`fortio`, `-c 16`, 3-run 중앙값) | 지속 처리량 (QPS) | `p50` 지연 | `p95` 지연 | `p99` 지연 | `HTTP 200` 성공률 |
+| 200,000건 arXiv 워크로드 (`server 0-3`, `loadgen 4-5`, `-r 0.00001`, 7-run 중앙값) | QPS (min–max, IQR) | `avg` | `p50` | `p95` | `p99` (IQR) | 부하기 CPU (`cpu4-5` 중앙값) | `HTTP 200` |
+|---|---|---|---|---|---|---|---|
+| **고빈도 단일어 BM25** (`q=quantum`, `limit=10`) | **`20,786.12`** (`20,563–21,283`, IQR `473.37`) | `0.77 ms` | `0.77 ms` | `1.18 ms` | **`1.44 ms`** (`0.053 ms`) | `45.92% / 200%` (`avg 22.96%`) | `100.0%` (`1,464,859`건) |
+| **다중어 + 불용어 제거 BM25** (`q=neural networks and learning`) | **`11,855.22`** (`11,753–11,913`, IQR `105.42`) | `1.35 ms` | `1.33 ms` | `2.16 ms` | **`2.44 ms`** (`0.012 ms`) | `30.30% / 200%` (`avg 15.15%`) | `100.0%` (`828,500`건) |
+| **학술 복합어 + 어간 정규화 BM25** (`q=quark-antiquark energies`) | **`3,683.84`** (`3,495–3,692`, IQR `12.33`) | `4.34 ms` | `4.37 ms` | `6.58 ms` | **`6.99 ms`** (`0.064 ms`) | `23.28% / 200%` (`avg 11.64%`) | `100.0%` (`256,204`건) |
+| **20만 건 Keyset 첫 페이지** (`GET /api/items?limit=20`) | **`94,315.70`** (`93,015–95,683`, IQR `1,037.90`) | `0.170 ms` | `0.166 ms` | `0.257 ms` | **`0.346 ms`** (`0.024 ms`) | `98.64% / 200%` (`avg 49.32%`) | `100.0%` (`6,619,373`건) |
+
+> **코어 고정 전/후 비교 (`q=quark-antiquark energies`, `b7f31b1`, `performance`, `-r 0.00001`, 각 1회씩 연속 측정)**:
+> - **비고정 (6코어 공유)**: QPS 중앙값 `4,434.39` (`4,357.18–4,483.74`, IQR **`66.28`**), `avg 3.61 ms`, `p50 3.65 ms`, `p99 6.94 ms` (IQR `0.249 ms`). *(비고정 `/proc/stat` CPU는 서버 CPU까지 합산되므로 부하기 병목 판단에 사용하지 않음.)*
+> - **고정 (`server 0-3`, `fortio 4-5`)**: QPS 중앙값 `3,233.63` (`3,222.31–3,248.26`, IQR **`8.49`**), `avg 4.95 ms`, `p50 5.05 ms`, `p99 8.40 ms` (IQR `0.084 ms`), 부하기 CPU `21.92% / 200%`.
+> - **해석**: 4코어로 서버 자원을 격리한 결과 QPS 범위와 IQR이 축소되었으며(`126.56 / IQR 66.28` → `25.95 / IQR 8.49`, `p99` IQR `0.249 ms → 0.084 ms`), 이는 **코어 경합 가설과 일치**합니다(각 1회 연속 측정). 단, 예전 README에서 관측됐던 큰 편차(`1,563.7~2,924.8 QPS`)는 이번 비고정 조건에서도 재현되지 않았고 원인은 확인하지 못했습니다(`governor`와 백그라운드 부하 등 측정 조건이 달랐습니다). 같은 고정 조건에서도 서버를 따로 띄운 두 측정의 QPS 중앙값이 3,233.63과 3,683.84로 약 14% 달랐고 원인은 확인하지 못했다. IQR은 한 번 띄운 서버 안에서의 편차만 나타내므로, 이보다 작은 차이는 성능 차이로 해석하지 않는다.
+
+#### REST 단독 vs 동시 gRPC `SearchItemsStream` 병행 (`server 0-3`, `loadgen 4-5`, `-r 0.00001`, 7-run 중앙값)
+
+동일 200,000건 프로세스에서 `q=quantum&limit=10` REST 부하(`fortio -c 16`)와 gRPC `SearchItemsStream` 부하(`grpc-load-driver -c 16`)를 동시에 인가해 공유 `LoadTracker` 집계·지연 및 과부하 보호 동작을 확인했습니다.
+
+| 조건 (`q=quantum&limit=10`, 200k arXiv) | REST QPS (min–max, IQR) | REST `avg / p50 / p99` | gRPC `streams/s` (min–max, IQR) | 부하기 CPU (`cpu4-5`) | REST (`200` / `503`) · gRPC (`완료` / `RE`) · `shed_total` & `rif` |
 |---|---|---|---|---|---|
-| **고빈도 단일어 BM25** (`q=quantum`, `limit=10`) | **`18,849.45 QPS`** | `0.73 ms` | `1.90 ms` | **`2.88 ms`** | `100.0%` (`541,623`건, `0` errors) |
-| **다중어 + 불용어 제거 BM25** (`q=neural networks and learning`) | **`11,155.49 QPS`** | `1.44 ms` | `2.78 ms` | **`3.77 ms`** | `100.0%` (`332,136`건, `0` errors) |
-| **학술 복합어 + 어간 정규화 BM25** (`q=quark-antiquark energies`) | **`1,608.75 QPS`** (`1,563.7–2,924.8`) | `9.73 ms` | `16.22 ms` | **`19.73 ms`** | `100.0%` (`61,027`건, `0` errors) |
-| **20만 건 Keyset 첫 페이지** (`GET /api/items?limit=20`) | **`69,435.23 QPS`** (`58,743–76,437`) | `0.53 ms` | `0.96 ms` | **`1.00 ms`** | `100.0%` (`2,046,203`건, `0` errors) |
+| **REST 단독** (`-c 16`, `MAX_CONCURRENCY=1024`) | **`20,786.12`** (`20,563–21,283`, `473.37`) | `0.77 / 0.77 / 1.44 ms` | — | `45.92% / 200%` | REST `1,464,859` / `0` · `shed_total=0` · `rif=0` |
+| **REST + gRPC 병행** (`-c 16` + `-c 16`, `MAX_CONCURRENCY=1024`) | **`8,856.42`** (`8,754–9,122`, `164.56`) | `1.81 / 1.79 / 3.39 ms` | **`10,400.70`** (`10,318–10,629`, `146.80`) | `100.86% / 200%` | REST `622,611` / `0` · gRPC `876,844` / `0` (`probe` 일치) · **`rif=0`** |
+| **공유 RIF 상한 2** (`-c 16` + `-c 16`, `MAX_CONCURRENCY=2`, 5s×7) | — *(503 혼재)* | — *(503 혼재)* | — | `169.46% / 200%` (`avg 84.73%`) | REST `92,771` / **`463,388`** · gRPC `287,291` / **`1,794,378`** (`other=0`) · `shed_total=2,257,856` (`diff +90`) · **`rif=0`** |
 
-> **R5 재측정 변동성 공개**: `q=quark-antiquark energies`는 3회 실행 간 편차가 컸습니다(`1,563.7 / 1,608.8 / 2,924.8 QPS`, `p99 19.96 / 19.73 / 11.68 ms`). R5에서 `normalize_scientific_stem`의 `y → i` 규칙 통합(`energies` / `energy` → `energi`) 이후 동일 대용량 posting list를 스캔하며 6-core Co-located 환경의 스케줄링·캐시 경합 영향을 받습니다.
-
-#### REST 단독 vs 동시 gRPC `SearchItemsStream` 병행 (`LoadTracker` 단일 예산 공유 실측)
-
-동일 200,000건 프로세스에서 `q=quantum&limit=10` REST 부하(`fortio -c 16`)와 gRPC `SearchItemsStream` 부하(`grpc-load-driver -c 16`)를 동시에 인가해 공유 `LoadTracker` 집계·지연 영향 및 과부하 차단을 실측했습니다.
-
-| 조건 (`q=quantum&limit=10`, 200k arXiv) | REST QPS | REST `p50 / p99` | gRPC `streams/s` | 차단 (`503` / `RESOURCE_EXHAUSTED`) | 종료 후 `rif` |
-|---|---|---|---|---|---|
-| **REST 단독** (`-c 16`, `MAX_CONCURRENCY=1024`) | **`18,849.45`** | `0.73 ms / 2.88 ms` | — | `0` / — | `0` |
-| **REST + gRPC 병행** (`-c 16` + `-c 16`, `MAX_CONCURRENCY=1024`) | **`11,122.58`** | `1.36 ms / 3.74 ms` | **`10,307.47`** (`373,771`건) | `0` / `0` (`probe` 합계 정확 일치) | **`0`** |
-| **공유 RIF 상한 초과** (`-c 16` + `-c 16`, `MAX_CONCURRENCY=4`, 5s) | `38,583` `200` / `32,867` `503` | — | **`8,144.36`** (`48,899`건) | **`32,867` / `46,279`** (`shed_total=79,152`) | **`0`** |
-
-> `MAX_CONCURRENCY=24` (`-c 16 + -c 16 = 32`) 조건에서는 개별 질의 평균 지연이 `1.43 ms`로 짧아 순간 동시성 초과가 발생하지 않았습니다(`shed_total=0`, `rif_after=0`). 위 과부하 차단 행은 의도적으로 `MAX_CONCURRENCY=4`로 낮춘 별도 5초 검증에서 두 프로토콜 모두 동일한 `LoadTracker`로 즉시 차단되고 종료 후 `rif=0`으로 복귀함을 확인한 수치입니다.
+> **측정 참고**:
+> - 모든 고정 실행에서 부하기(`cpu4-5`) 평균 점유율은 최대 `84.73%` (`169.46% / 200%`, 일반 부하는 최대 `50.43%` / `100.86%`)로 임계치(`180% / 200%`) 미만이었습니다.
+> - `MAX_CONCURRENCY=2` 구간의 REST QPS/지연은 빠르게 거부된 `503` 응답이 섞여 있으므로 성능 지표로 표기하지 않았습니다. 서버 `/internal/probe`의 `shed_total` 증분(`2,257,856`)과 클라이언트 관측 차단 합계(`REST 463,388 + gRPC 1,794,378 = 2,257,766`)는 `+90`건 차이가 나며, 이는 각 7회 실행 직전 `fortio` warmup 요청(`-c 16`, 총 112건) 중 초과 거부된 건수에서 비롯합니다. 종료 후 `rif`는 모든 실행에서 `0`으로 복귀했습니다.
 
 #### `criterion` 마이크로 벤치마크 (`search-core`, `step1b_post_r5`, `REAL_ARXIV_PAPERS` 기준)
 
@@ -171,12 +176,12 @@ docker run -e API_KEY=<YOUR_SECRET> -p 8080:8080 rust-api
 - `CreateItem (CreateItemRequest) returns (ItemReply)` *(쓰기 RPC — `WritePolicy` 적용: 기본 `DenyAll`, `API_KEY` 설정 시 `x-api-key` 또는 `authorization: Bearer <token>` 필수, 워밍업 중 `Code::Unavailable`)*
 - `GetItem (GetItemRequest) returns (ItemReply)`
 - `DeleteItem (DeleteItemRequest) returns (DeleteItemReply)` *(쓰기 RPC — 동일 `WritePolicy` 및 워밍업 게이트 적용)*
-- `SearchItemsStream (SearchItemsRequest) returns (stream ScoredItemReply)` *(공유 `LoadTracker` RIF → `Code::ResourceExhausted`, `64 KiB` 디코드 상한 → `Code::OutOfRange`, 스트림 본문 데드라인 `min(grpc-timeout, request_timeout)` 초과 절단 시 `Code::DeadlineExceeded`)*
+- `SearchItemsStream (SearchItemsRequest) returns (stream ScoredItemReply)` *(공유 `LoadTracker` RIF → `Code::ResourceExhausted`, `64 KiB` 디코드 상한 → `Code::OutOfRange`, 스트림 본문 데드라인 `min(grpc-timeout, request_timeout)`은 **핸들러 실행 시작 시점 기준**으로 계산되며 초과 절단 시 `Code::DeadlineExceeded`)*
 
-> **스트림 정체 메모리 상한 & 미해결 한계 (정직한 선제 공개)**: 느리거나 읽기를 멈춘 HTTP/2 클라이언트는 연결이 끊길 때까지 `hyper`/`h2` 송신 버퍼를 점유할 수 있습니다(HTTP/2 PING은 flow control 영향을 받지 않아 keepalive만으로 정리 불가). 본 서버는 데드라인 도달 시 `RifGuard`를 즉시 해제하고 전역 TCP 연결 수 `C`(`GRPC_MAX_CONNECTIONS`, 기본 `32`)와 연결당 동시 스트림 수 `M`(`GRPC_MAX_CONCURRENT_STREAMS`, 기본 `16`)을 제한하여 최악 정체 메모리를 **`C × M × (스트림당 약 150 KiB)`**(기본값 `32 × 16 × 150 KiB ≈ 75 MiB`, **`소스 기반 계산, 실측 아님`**)로 유한화합니다.
-> - 산정 근거: (a) `h2-0.4.21`의 `max_send_buffer_size` `400 KiB`는 연결당이 아니라 **스트림당** 상한이며(`server.rs:980`), (b) 아이템 길이 제한이 문자 수 기준이라 UTF-8 최대 약 `40 KB`, (c) `tonic` `EncodeBody`가 `32 KiB` yield threshold까지 메시지를 묶어 미전송 청크가 최대 약 `72 KiB`이고 `hyper` `buffered_data`와 `h2` 큐를 합치면 스트림당 약 `150 KiB`입니다.
+> **스트림 정체 메모리 상한 & 연결 강제 회수 한계 (정직한 선제 공개)**: 느리거나 읽기를 멈춘 HTTP/2 클라이언트는 연결이 끊길 때까지 `hyper`/`h2` 송신 버퍼를 점유할 수 있습니다(HTTP/2 PING은 flow control 영향을 받지 않아 keepalive만으로 정리 불가). 본 서버는 (1) 데드라인 도달 시 `RifGuard`를 즉시 해제하고, (2) 전역 TCP 연결 수 `C`(`GRPC_MAX_CONNECTIONS`, 기본 `32`)와 연결당 동시 스트림 수 `M`(`GRPC_MAX_CONCURRENT_STREAMS`, 기본 `16`)을 제한해 정체 메모리의 보수적 상한을 **`C × M × (스트림당 약 150 KiB)`**(기본값 `32 × 16 × 150 KiB ≈ 75 MiB`, **`소스 기반 계산, 실측 아님`**)로 유한화하며, (3) `Server::builder()`에 `.max_connection_age(300초)` 및 `.max_connection_age_grace(30초)`를 적용해 멈춘 연결을 강제 회수합니다.
+> - 산정 근거: (a) `h2-0.4.21`의 `max_send_buffer_size` `400 KiB`는 연결당이 아니라 **스트림당** 상한이며(`server.rs:980`), (b) 아이템 길이 제한이 문자 수 기준이라 UTF-8 최대 약 `40 KB`, (c) `GuardedSearchStream`이 아이템마다 yield하므로 `tonic` `EncodeBody`의 미전송 청크는 32 KiB 묶음이 아니라 **아이템 1건(최대 약 `40 KB` + 프레이밍)**이며, `hyper` `buffered_data`와 `h2` 큐 여유분까지 감안해 스트림당 `150 KiB`를 보수적 상한으로 둡니다.
 > - 연결 상한 `C`에 도달하면 초과 연결은 OS `listen` backlog에서 대기합니다.
-> - **연결 강제 종료를 통한 완전 회수는 예정 작업**입니다.
+> - **`tonic 0.14.9` 연결 회수 한계**: `max_connection_age`(300s)와 `max_connection_age_grace`(30s)를 함께 설정하면 `tonic` 0.14.9는 `age` 시점에 `GOAWAY`를 먼저 보내지 않고 `age + grace`(`330초`)에 연결을 즉시 끊습니다(`ForcefulShutdown`). 따라서 정상 클라이언트도 약 330초마다 재연결하며, 그 순간 진행 중이던 RPC가 실패하거나 `CreateItem`의 성공 여부를 호출자가 알 수 없게 될 수 있습니다.
 
 ### 환경변수 설정
 
@@ -192,6 +197,7 @@ docker run -e API_KEY=<YOUR_SECRET> -p 8080:8080 rust-api
 | `rust-api` | `GRPC_HOST` / `GRPC_PORT` | `HOST` / *(미설정 시 비활성화)* | `GRPC_PORT`(예: `50051`) 설정 시 단일 프로세스 안에서 동일 인덱스·`LoadTracker`를 공유하는 gRPC 리스너 동시 기동 |
 | `rust-api` / `grpc-service` | `GRPC_MAX_CONNECTIONS` | `32` | gRPC 전역 최대 동시 TCP 연결 수 `C` (초과 시 OS `listen` backlog 대기) |
 | `rust-api` / `grpc-service` | `GRPC_MAX_CONCURRENT_STREAMS` | `16` | gRPC 연결당 최대 동시 HTTP/2 스트림 수 `M` |
+| `rust-api` / `grpc-service` | `SHUTDOWN_DRAIN_TIMEOUT_SECS` | `15` | Graceful shutdown 시 HTTP+gRPC 합산 drain 대기 상한(범위 `1~300`초; Kubernetes에서는 `terminationGracePeriodSeconds`, 현재 `30`초보다 짧아야 함) |
 | `grpc-service` (단독 바이너리) | `GRPC_HOST` / `GRPC_PORT` | `0.0.0.0` / `50051` | 단독 gRPC 서버 실행 시 바인딩 호스트 및 포트 |
 
 > **참고**: 외부 RDB 어댑터 분리 이후 `DATABASE_URL`이 설정되어 있으면 무시되며, 기동 시 인메모리 휘발 저장임을 알리는 `WARN` 로그가 출력됩니다. `SIGTERM`/`SIGINT` 수신 시 진행 중인 코퍼스 적재 태스크를 `abort`하고 정상 종료 코드 `0`을 반환합니다.
@@ -267,7 +273,8 @@ curl http://localhost:8080/internal/probe
 │   └── unified_and_loader_test.rs      # 워밍업 게이트, take 라인 캡, 조기 종료/시그널 전파, 공유 RIF
 ├── flake.nix                           # Nix Flakes 재현 가능 개발/빌드 환경 (`flake.lock` 포함)
 ├── Dockerfile                          # 멀티 스테이지 빌드 (보안 강화 + 자체 헬스체크)
-├── k8s/                                # Deployment (RollingUpdate), Service, HPA (2~10 Pods)
+├── k8s/                                # 기본 소규모 Deployment (RollingUpdate), Service, HPA (2~10 Pods)
+├── deploy/arxiv-200k/                  # 20만 건 PVC 마운트 단일 Pod 독립 Deployment 예제 (Argo CD k8s/ 분리)
 ├── docs/images/                        # 벤치마크, Argo CD GitOps, HPA 오토스케일링 실측 캡처
 └── .github/workflows/
     └── ci-cd.yaml                      # CI/CD 파이프라인 (PR: RustSec + Clippy + Test + Bench no-run / main: GHCR)
@@ -288,7 +295,7 @@ curl http://localhost:8080/internal/probe
 ### 단계별 진행 로드맵
 - **[완료] Foundation (PR #11)**: 외부 RDB 코드를 [rdb-benchmark-lab](https://github.com/jinhosoon/rdb-benchmark-lab)으로 분리, 순수 Rust 역색인 + Okapi BM25 Top-K 엔진(`6,330 QPS`, `p99 170 µs`), `Arc<Item>` 64-Shard `RwLock`, Keyset 커서 페이징, Lock-free CAS RIF `503` 백프레셔, REST/gRPC 상수 시간 `API_KEY` 인증, `2.0 MB` 컨테이너 · Nix Flake · Argo CD + K8s HPA(`2 → 6` Pod 무중단 증설) 실측 검증
 - **[완료] Step 1-A — `crates/search-core` 독립 & 마이크로 벤치마크**: `SearchEngine`을 독립 순수 라이브러리 크레이트(`crates/search-core`)로 추출, `domain::constant_time_eq` 이동으로 `grpc-service → rust-api` 역의존 제거, `criterion` 벤치마크(`benches/bm25_bench.rs`) 및 CI `pull_request` / `clippy` / `cargo bench --no-run` 게이트 추가
-- **[완료] Step 1-B — 단일 프로세스 통합 & 과학 논문 분석기 & 200k 로더 (R1~R6 하드닝 포함)**: 단일 프로세스 듀얼 포트(`GRPC_PORT` 설정 시 REST+gRPC 동일 `SearchEngine`·`LoadTracker` 공유 및 양방향 조기 에러 전파/Graceful Shutdown), 기본 Fail-closed `WritePolicy`(루프백 예외 제거), gRPC 스트림 본문 데드라인(`Code::DeadlineExceeded`)·`64 KiB` 디코드 상한(`Code::OutOfRange`)·전역 연결/스트림 상한(`C=32`, `M=16`), 과학 논문 분석기(`TECH_TOKENS` `c++`/`c#`/`f#`/`g++` + 비영숫자 경계, 컴파일러 검증 `match` 영문 불용어 **73종**, 단일 `normalize_scientific_stem` 및 US/UK `-ll-` 규칙: `modeling → model` / `modelling → modell`), `arxiv-200k.jsonl` 스트리밍 로더(`take(128 KiB + 1)`, **`34,831 docs/s`**, `RSS 387.16 MB`) 및 워밍업 쓰기 게이트(`503 + Retry-After: 5` / `UNAVAILABLE`, 실패 시 `exit 1`) + 20만 건 `fortio` 3-run 실측(`q=quantum` **`18,849 QPS`**, `p99 2.88 ms`; REST+gRPC 병행 시 `11,123 QPS` + `10,307 streams/s`)
+- **[완료] Step 1-B — 단일 프로세스 통합 & 과학 논문 분석기 & 200k 로더 (hardening 포함)**: 단일 프로세스 듀얼 포트(`GRPC_PORT` 설정 시 REST+gRPC 동일 `SearchEngine`·`LoadTracker` 공유, 양방향 조기 에러 전파, `SHUTDOWN_DRAIN_TIMEOUT_SECS` 기본 `15s` 상한, `localhost` 등 호스트명 바인딩), 기본 Fail-closed `WritePolicy`(루프백 예외 제거), gRPC `max_connection_age(300s)`/`max_connection_age_grace(30s)` 회수 · `64 KiB` 디코드 상한(`Code::OutOfRange`) · 스트림 본문 데드라인(`Code::DeadlineExceeded`) · 전역 연결/스트림 상한(`C=32`, `M=16`), 과학 논문 분석기(`TECH_TOKENS` 경계, 컴파일러 검증 `match` 영문 불용어 **73종**, 단일 `normalize_scientific_stem`, `U+212A` ASCII 폴딩), `arxiv-200k.jsonl` 스트리밍 로더(`take(128 KiB + 1)`, **`40,642 docs/s`**, `RSS 389.84 MB`), 워밍업 쓰기 게이트(`503 + Retry-After: 5` / `UNAVAILABLE`, 실패 시 `exit 1`), [deploy/arxiv-200k/deployment.yaml](deploy/arxiv-200k/deployment.yaml) 예제 + 코어 고정 7회 중앙값 실측(`server 0-3` / `loadgen 4-5`, `-r 0.00001`: `q=quantum` **`20,786 QPS`** / `p99 1.44 ms`, Keyset `94,316 QPS` / `p99 0.346 ms`, REST+gRPC 병행 `8,856 QPS` + `10,401 streams/s`, `MAX_CONCURRENCY=2` 공유 차단 `2,257,856`건 및 `rif=0` 복귀)
 - **[예정] Step 2 — `crates/opensearch-pipeline` (독립 설계)**: OpenSearch 과학 논문 전용 Custom Analyzer·매핑 튜닝, 20만 건 `arxiv-200k.jsonl` 비동기 스트리밍 `_bulk` 색인 파이프라인(메모리·처리량 프로파일링), LM 근거 탐색용 Hybrid Search(BM25 + Vector k-NN / RRF) 및 `search-core` vs `OpenSearch` 실측 비교
 
 ## 보안 설계

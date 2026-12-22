@@ -35,9 +35,8 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let http_listener = TcpListener::bind(config.bind_addr()).await?;
-    let grpc_listener = match config.grpc_socket_addr() {
-        Some(Ok(addr)) => Some(TcpListener::bind(addr).await?),
-        Some(Err(err)) => return Err(Box::new(err)),
+    let grpc_listener = match config.grpc_bind_addr() {
+        Some(addr) => Some(TcpListener::bind(addr).await?),
         None => None,
     };
 

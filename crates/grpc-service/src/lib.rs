@@ -53,6 +53,15 @@ pub const DEFAULT_GRPC_MAX_CONCURRENCY: usize = 1024;
 /// gRPC Graceful shutdown drain 기본 시간 상한 (요청 타임아웃 10s 초과, K8s `terminationGracePeriodSeconds: 30` 미만)
 pub const DEFAULT_GRPC_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// gRPC 연결 최대 수명 기본값 (`300초`; `max_connection_age_grace`와 함께 설정 시 `age + grace` 후 강제 종료)
+pub const DEFAULT_GRPC_MAX_CONNECTION_AGE: Duration = Duration::from_secs(300);
+
+/// gRPC 연결 최대 수명 유예 기본값 (`30초`; tonic 0.14.9는 `age` 시점 GOAWAY 없이 `age + grace`에서 즉시 끊음)
+pub const DEFAULT_GRPC_MAX_CONNECTION_AGE_GRACE: Duration = Duration::from_secs(30);
+
+const ACCEPT_ERROR_BACKOFF_INITIAL: Duration = Duration::from_millis(10);
+const ACCEPT_ERROR_BACKOFF_MAX: Duration = Duration::from_secs(1);
+
 const SECONDS_IN_HOUR: u64 = 60 * 60;
 const SECONDS_IN_MINUTE: u64 = 60;
 const MAX_GRPC_TIMEOUT_VALUE_DIGITS: usize = 8;
@@ -64,6 +73,8 @@ pub struct GrpcServerConfig {
     pub load_tracker: LoadTracker,
     pub request_timeout: Duration,
     pub shutdown_drain_timeout: Duration,
+    pub max_connection_age: Duration,
+    pub max_connection_age_grace: Duration,
     pub max_decoding_message_size: usize,
     pub max_connections: usize,
     pub max_concurrent_streams: u32,
@@ -76,6 +87,8 @@ impl GrpcServerConfig {
             load_tracker,
             request_timeout: DEFAULT_GRPC_TIMEOUT,
             shutdown_drain_timeout: DEFAULT_GRPC_SHUTDOWN_DRAIN_TIMEOUT,
+            max_connection_age: DEFAULT_GRPC_MAX_CONNECTION_AGE,
+            max_connection_age_grace: DEFAULT_GRPC_MAX_CONNECTION_AGE_GRACE,
             max_decoding_message_size: MAX_GRPC_MESSAGE_BYTES,
             max_connections: DEFAULT_GRPC_MAX_CONNECTIONS,
             max_concurrent_streams: DEFAULT_GRPC_MAX_CONCURRENT_STREAMS,
@@ -455,6 +468,7 @@ pub fn bounded_nodelay_incoming_with_handle(
     let semaphore = Arc::new(Semaphore::new(max_connections.max(1)));
     let (tx, rx) = tokio::sync::mpsc::channel(1);
     let task = tokio::spawn(async move {
+        let mut backoff = ACCEPT_ERROR_BACKOFF_INITIAL;
         loop {
             let slot = tokio::select! {
                 biased;
@@ -479,6 +493,7 @@ pub fn bounded_nodelay_incoming_with_handle(
             };
             match accepted {
                 Ok((stream, _addr)) => {
+                    backoff = ACCEPT_ERROR_BACKOFF_INITIAL;
                     let _ = stream.set_nodelay(true);
                     slot.send(Ok(PermittedTcpStream {
                         inner: stream,
@@ -488,6 +503,12 @@ pub fn bounded_nodelay_incoming_with_handle(
                 Err(err) => {
                     drop(permit);
                     slot.send(Err(err));
+                    tokio::select! {
+                        biased;
+                        _ = tx.closed() => break,
+                        _ = tokio::time::sleep(backoff) => {}
+                    }
+                    backoff = (backoff * 2).min(ACCEPT_ERROR_BACKOFF_MAX);
                 }
             }
         }
@@ -557,6 +578,8 @@ where
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let server_fut = Server::builder()
         .timeout(config.request_timeout)
+        .max_connection_age(config.max_connection_age)
+        .max_connection_age_grace(config.max_connection_age_grace)
         .max_concurrent_streams(Some(max_streams))
         .concurrency_limit_per_connection(max_streams as usize)
         .add_service(service)
@@ -595,14 +618,15 @@ where
     }
 }
 
-/// Runs the gRPC server on `bind_addr` with explicit `GrpcServerConfig` and graceful shutdown.
-pub async fn serve_grpc<F>(
-    bind_addr: SocketAddr,
+/// Runs the gRPC server on `bind_addr` (host:port or `SocketAddr`) with explicit `GrpcServerConfig` and graceful shutdown.
+pub async fn serve_grpc<A, F>(
+    bind_addr: A,
     engine: SearchEngine,
     config: GrpcServerConfig,
     shutdown: F,
 ) -> Result<(), Box<dyn Error + Send + Sync>>
 where
+    A: tokio::net::ToSocketAddrs,
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     let listener = TcpListener::bind(bind_addr).await?;
@@ -638,6 +662,8 @@ pub async fn spawn_grpc_server_with_config(
     let handle = tokio::spawn(async move {
         let _ = Server::builder()
             .timeout(config.request_timeout)
+            .max_connection_age(config.max_connection_age)
+            .max_connection_age_grace(config.max_connection_age_grace)
             .max_concurrent_streams(Some(max_streams))
             .concurrency_limit_per_connection(max_streams as usize)
             .add_service(service)
