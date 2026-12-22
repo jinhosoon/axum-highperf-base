@@ -62,36 +62,38 @@ Arch Linux 환경에서 `release` 프로파일(`opt-level = 3`, `lto = true`, `c
 
 ![Benchmark Result](docs/images/benchmark-result.png)
 
-### 200,000건 실제 arXiv 논문(`arxiv-200k.jsonl`, 186 MB) 단일 프로세스 코어 고정 실측 (Step 1-B, `4f986e7`)
+### 200,000건 실제 arXiv 논문(`arxiv-200k.jsonl`, 186 MB) 단일 프로세스 코어 고정 실측 (Step 1-B, `b7f31b1`)
 
-> **측정 환경 & 한계 선제 명시**: `6-core / 15.5 GiB` 단일 호스트 Co-located (`scaling_governor=performance`, 커밋 `4f986e7`, 서버 `taskset -c 0-3`, `fortio 1.77` `--cpuset-cpus=4-5` `-c 16 -qps 0 -t 10s`, `grpc-load-driver` `taskset -c 4-5`; 각 조건 **첫 회 폐기 후 7회 측정** 중앙값 · min–max · IQR). `InvertedIndex`는 단일 `RwLock` 구조이므로 20만 건 규모에서 고빈도 동시 쓰기(Write)가 섞이면 쓰기 락 경합이 발생합니다. **저장소가 Pod별 인메모리이므로 `replicas >= 2`이면 쓰기가 한 Pod에만 반영되고 Pod 교체 시 사라집니다.** 또한 `arxiv-200k.jsonl`은 기본 `k8s/deployment.yaml` 메모리 제한(`128Mi`) 및 기본 `MAX_IN_MEMORY_ITEMS=50000`에 들어가지 않으므로 20만 건 단일 Pod 예제는 [deploy/arxiv-200k/deployment.yaml](deploy/arxiv-200k/deployment.yaml)로 분리했습니다 (`docker run --read-only --memory=768m --cpus=2`에서 `/ready 200` (`5,795 ms`), 프로세스 `VmHWM 396,312 kB` (`387.02 MiB`), cgroup `memory.peak 569.66 MiB` (`383.4 MiB / 768 MiB`) 확인, **실제 Kubernetes 클러스터에서는 미검증**).
+> **측정 환경 & 한계 선제 명시**: `6-core / 15.5 GiB` 단일 호스트 Co-located (`scaling_governor=performance`, 커밋 `b7f31b1` · 코드 `4f986e7`, 서버 `taskset -c 0-3`, `fortio 1.77` `--cpuset-cpus=4-5` `-r 0.00001` (`10 µs` 히스토그램 해상도) `-c 16 -qps 0 -t 10s`, `grpc-load-driver` `taskset -c 4-5`; 각 조건 **첫 회 폐기 후 7회 측정** 중앙값 · min–max · IQR). `InvertedIndex`는 단일 `RwLock` 구조이므로 20만 건 규모에서 고빈도 동시 쓰기(Write)가 섞이면 쓰기 락 경합이 발생합니다. **저장소가 Pod별 인메모리이므로 `replicas >= 2`이면 쓰기가 한 Pod에만 반영되고 Pod 교체 시 사라집니다.** 또한 `arxiv-200k.jsonl`은 기본 `k8s/deployment.yaml` 메모리 제한(`128Mi`) 및 기본 `MAX_IN_MEMORY_ITEMS=50000`에 들어가지 않으므로 20만 건 단일 Pod 예제는 [deploy/arxiv-200k/deployment.yaml](deploy/arxiv-200k/deployment.yaml)로 분리했습니다 (`docker run --read-only --memory=768m --cpus=2`에서 `/ready 200` (`5,795 ms`), 프로세스 `VmHWM 396,312 kB` (`387.02 MiB`), cgroup `memory.peak 569.66 MiB` (`383.4 MiB / 768 MiB`) 확인, **실제 Kubernetes 클러스터에서는 미검증**).
 
-- **스트리밍 기동 적재 (`INITIAL_CORPUS_JSONL`, 서버 4코어 `0-3` 고정)**: `/health` **`2.39 ms`** 즉시 기동 (`/ready` `503 warming_up` 확인) → **200,000건 적재 완료 `5.17 s` (`38,684.72 docs/sec`)** → `/ready` `200 ready` 자동 개방
-- **프로세스 메모리 (`VmRSS` / `VmHWM`)**: 20만 건 색인 직후 **`387.36 MB`**, 전체 REST/gRPC 부하 직후 **`393.72 MB`** (`AsyncReadExt::take(128 KiB + 1)`로 개행 없는 초대형 라인도 버퍼링 전 차단)
+- **스트리밍 기동 적재 (`INITIAL_CORPUS_JSONL`, 서버 4코어 `0-3` 고정)**: `/health` **`11.16 ms`** 즉시 기동 (`/ready` `503 warming_up` 확인) → **200,000건 적재 완료 `4.921 s` (`40,642.15 docs/sec`)** → `/ready` `200 ready` 자동 개방
+- **프로세스 메모리 (`VmRSS` / `VmHWM`)**: 20만 건 색인 직후 **`389.84 MB`**, 전체 REST/gRPC 부하 직후 **`396.23 MB`** (`AsyncReadExt::take(128 KiB + 1)`로 개행 없는 초대형 라인도 버퍼링 전 차단)
 
-| 200,000건 arXiv 워크로드 (`server 0-3`, `loadgen 4-5`, 7-run 중앙값) | QPS (min–max, IQR) | `p50` | `p95` | `p99` (IQR) | 부하기 CPU (`cpu4-5` 중앙값) | `HTTP 200` |
-|---|---|---|---|---|---|---|
-| **고빈도 단일어 BM25** (`q=quantum`, `limit=10`) | **`19,815.03`** (`16,730–20,178`, IQR `346.18`) | `0.69 ms` | `1.75 ms` | **`1.96 ms`** (`0.013 ms`) | `42.76% / 200%` (`avg 21.38%`) | `100.0%` (`1,361,938`건) |
-| **다중어 + 불용어 제거 BM25** (`q=neural networks and learning`) | **`11,780.69`** (`11,688–11,869`, IQR `40.80`) | `1.40 ms` | `2.37 ms` | **`2.88 ms`** (`0.016 ms`) | `35.06% / 200%` (`avg 17.53%`) | `100.0%` (`825,206`건) |
-| **학술 복합어 + 어간 정규화 BM25** (`q=quark-antiquark energies`) | **`3,635.08`** (`3,625–3,647`, IQR `14.98`) | `4.57 ms` | `6.58 ms` | **`7.00 ms`** (`0.069 ms`) | `22.66% / 200%` (`avg 11.33%`) | `100.0%` (`254,568`건) |
-| **20만 건 Keyset 첫 페이지** (`GET /api/items?limit=20`) | **`99,276.65`** (`98,915–100,205`, IQR `891.56`) | `0.52 ms` | `0.95 ms` | **`0.99 ms`** (`0.0001 ms`) | `94.26% / 200%` (`avg 47.13%`) | `100.0%` (`6,962,464`건) |
+| 200,000건 arXiv 워크로드 (`server 0-3`, `loadgen 4-5`, `-r 0.00001`, 7-run 중앙값) | QPS (min–max, IQR) | `avg` | `p50` | `p95` | `p99` (IQR) | 부하기 CPU (`cpu4-5` 중앙값) | `HTTP 200` |
+|---|---|---|---|---|---|---|---|
+| **고빈도 단일어 BM25** (`q=quantum`, `limit=10`) | **`20,786.12`** (`20,563–21,283`, IQR `473.37`) | `0.77 ms` | `0.77 ms` | `1.18 ms` | **`1.44 ms`** (`0.053 ms`) | `45.92% / 200%` (`avg 22.96%`) | `100.0%` (`1,464,859`건) |
+| **다중어 + 불용어 제거 BM25** (`q=neural networks and learning`) | **`11,855.22`** (`11,753–11,913`, IQR `105.42`) | `1.35 ms` | `1.33 ms` | `2.16 ms` | **`2.44 ms`** (`0.012 ms`) | `30.30% / 200%` (`avg 15.15%`) | `100.0%` (`828,500`건) |
+| **학술 복합어 + 어간 정규화 BM25** (`q=quark-antiquark energies`) | **`3,683.84`** (`3,495–3,692`, IQR `12.33`) | `4.34 ms` | `4.37 ms` | `6.58 ms` | **`6.99 ms`** (`0.064 ms`) | `23.28% / 200%` (`avg 11.64%`) | `100.0%` (`256,204`건) |
+| **20만 건 Keyset 첫 페이지** (`GET /api/items?limit=20`) | **`94,315.70`** (`93,015–95,683`, IQR `1,037.90`) | `0.170 ms` | `0.166 ms` | `0.257 ms` | **`0.346 ms`** (`0.024 ms`) | `98.64% / 200%` (`avg 49.32%`) | `100.0%` (`6,619,373`건) |
 
-> **코어 고정 전/후 비교 (`q=quark-antiquark energies`, `4f986e7`, `performance`, 각 1회씩 연속 측정)**:
-> - **비고정 (6코어 공유)**: QPS 중앙값 `4,502.91` (`4,457.29–4,529.79`, IQR **`25.20`**), `p99` 중앙값 `6.84 ms` (`6.75–7.04`, IQR `0.038 ms`). *(비고정 `/proc/stat` CPU는 서버 CPU까지 합산되므로 부하기 병목 판단에 사용하지 않음.)*
-> - **고정 (`server 0-3`, `fortio 4-5`)**: QPS 중앙값 `3,610.89` (`3,591.53–3,618.59`, IQR **`8.07`**), `p99` 중앙값 `7.10 ms` (`7.00–7.33`, IQR `0.179 ms`), 부하기 CPU `20.84% / 200%`.
-> - **해석**: 4코어로 서버 자원을 격리한 결과 QPS 범위와 IQR이 축소되었으며(`72.50 / IQR 25.20` → `27.06 / IQR 8.07`), 이는 **코어 경합 가설과 일치**합니다(각 1회 연속 측정이며 `p99` IQR은 `0.038 ms` vs `0.179 ms`).
+> **코어 고정 전/후 비교 (`q=quark-antiquark energies`, `b7f31b1`, `performance`, `-r 0.00001`, 각 1회씩 연속 측정)**:
+> - **비고정 (6코어 공유)**: QPS 중앙값 `4,434.39` (`4,357.18–4,483.74`, IQR **`66.28`**), `avg 3.61 ms`, `p50 3.65 ms`, `p99 6.94 ms` (IQR `0.249 ms`). *(비고정 `/proc/stat` CPU는 서버 CPU까지 합산되므로 부하기 병목 판단에 사용하지 않음.)*
+> - **고정 (`server 0-3`, `fortio 4-5`)**: QPS 중앙값 `3,233.63` (`3,222.31–3,248.26`, IQR **`8.49`**), `avg 4.95 ms`, `p50 5.05 ms`, `p99 8.40 ms` (IQR `0.084 ms`), 부하기 CPU `21.92% / 200%`.
+> - **해석**: 4코어로 서버 자원을 격리한 결과 QPS 범위와 IQR이 축소되었으며(`126.56 / IQR 66.28` → `25.95 / IQR 8.49`, `p99` IQR `0.249 ms → 0.084 ms`), 이는 **코어 경합 가설과 일치**합니다(각 1회 연속 측정). 단, 예전 README에서 관측됐던 큰 편차(`1,563.7~2,924.8 QPS`)는 이번 비고정 조건에서도 재현되지 않았고 원인은 확인하지 못했습니다(`governor`와 백그라운드 부하 등 측정 조건이 달랐습니다).
 
-#### REST 단독 vs 동시 gRPC `SearchItemsStream` 병행 (`server 0-3`, `loadgen 4-5`, 7-run 중앙값)
+#### REST 단독 vs 동시 gRPC `SearchItemsStream` 병행 (`server 0-3`, `loadgen 4-5`, `-r 0.00001`, 7-run 중앙값)
 
 동일 200,000건 프로세스에서 `q=quantum&limit=10` REST 부하(`fortio -c 16`)와 gRPC `SearchItemsStream` 부하(`grpc-load-driver -c 16`)를 동시에 인가해 공유 `LoadTracker` 집계·지연 및 과부하 보호 동작을 확인했습니다.
 
-| 조건 (`q=quantum&limit=10`, 200k arXiv) | REST QPS (min–max, IQR) | REST `p50 / p99` | gRPC `streams/s` (min–max, IQR) | 부하기 CPU (`cpu4-5`) | 차단 (`503` / `RE`) & `rif` |
+| 조건 (`q=quantum&limit=10`, 200k arXiv) | REST QPS (min–max, IQR) | REST `avg / p50 / p99` | gRPC `streams/s` (min–max, IQR) | 부하기 CPU (`cpu4-5`) | REST (`200` / `503`) · gRPC (`완료` / `RE`) · `shed_total` & `rif` |
 |---|---|---|---|---|---|
-| **REST 단독** (`-c 16`, `MAX_CONCURRENCY=1024`) | **`19,815.03`** (`16,730–20,178`, `346.18`) | `0.69 / 1.96 ms` | — | `42.76% / 200%` | `0` / — · `rif=0` |
-| **REST + gRPC 병행** (`-c 16` + `-c 16`, `MAX_CONCURRENCY=1024`) | **`8,592.65`** (`8,406–8,699`, `132.13`) | `1.85 / 3.74 ms` | **`10,024.48`** (`9,830–10,225`, `159.98`, 총 `841,352`건) | `95.20% / 200%` | `0` / `0` (`probe` 일치) · **`rif=0`** |
-| **공유 RIF 상한 4** (`-c 16` + `-c 16`, `MAX_CONCURRENCY=4`, 5s×7) | **`8,679.44`** (`8,603–9,746`, `120.26`) | — | **`11,154.22`** (`10,904–11,823`, `84.41`, 총 `550,463`건) | `90.32% / 200%` | `0` / `0` (코어 격리 상태에서 순시 동시성 `<= 4`) · **`rif=0`** |
+| **REST 단독** (`-c 16`, `MAX_CONCURRENCY=1024`) | **`20,786.12`** (`20,563–21,283`, `473.37`) | `0.77 / 0.77 / 1.44 ms` | — | `45.92% / 200%` | REST `1,464,859` / `0` · `shed_total=0` · `rif=0` |
+| **REST + gRPC 병행** (`-c 16` + `-c 16`, `MAX_CONCURRENCY=1024`) | **`8,856.42`** (`8,754–9,122`, `164.56`) | `1.81 / 1.79 / 3.39 ms` | **`10,400.70`** (`10,318–10,629`, `146.80`) | `100.86% / 200%` | REST `622,611` / `0` · gRPC `876,844` / `0` (`probe` 일치) · **`rif=0`** |
+| **공유 RIF 상한 2** (`-c 16` + `-c 16`, `MAX_CONCURRENCY=2`, 5s×7) | — *(503 혼재)* | — *(503 혼재)* | — | `169.46% / 200%` (`avg 84.73%`) | REST `92,771` / **`463,388`** · gRPC `287,291` / **`1,794,378`** (`other=0`) · `shed_total=2,257,856` (`diff +90`) · **`rif=0`** |
 
-> **측정 참고**: 모든 고정 실행에서 부하기(`cpu4-5`) 평균 점유율은 최대 `47.60%` (`95.20% / 200%`)로 임계치(`180% / 200%`) 미만이었으며, 공유 `LoadTracker`의 초과 요청 차단(`503` + `Code::ResourceExhausted`) 자체는 통합 테스트(`unified_server_shares_single_load_tracker_across_rest_and_grpc`, `internal_probe_and_rif_load_shedding_work`, `grpc_enforces_64kib_decode_limit_and_rif_admission`)에서 결정론적으로 검증합니다.
+> **측정 참고**:
+> - 모든 고정 실행에서 부하기(`cpu4-5`) 평균 점유율은 최대 `84.73%` (`169.46% / 200%`, 일반 부하는 최대 `50.43%` / `100.86%`)로 임계치(`180% / 200%`) 미만이었습니다.
+> - `MAX_CONCURRENCY=2` 구간의 REST QPS/지연은 빠르게 거부된 `503` 응답이 섞여 있으므로 성능 지표로 표기하지 않았습니다. 서버 `/internal/probe`의 `shed_total` 증분(`2,257,856`)과 클라이언트 관측 차단 합계(`REST 463,388 + gRPC 1,794,378 = 2,257,766`)는 `+90`건 차이가 나며, 이는 각 7회 실행 직전 `fortio` warmup 요청(`-c 16`, 총 112건) 중 초과 거부된 건수에서 비롯합니다. 종료 후 `rif`는 모든 실행에서 `0`으로 복귀했습니다.
 
 #### `criterion` 마이크로 벤치마크 (`search-core`, `step1b_post_r5`, `REAL_ARXIV_PAPERS` 기준)
 
@@ -293,7 +295,7 @@ curl http://localhost:8080/internal/probe
 ### 단계별 진행 로드맵
 - **[완료] Foundation (PR #11)**: 외부 RDB 코드를 [rdb-benchmark-lab](https://github.com/jinhosoon/rdb-benchmark-lab)으로 분리, 순수 Rust 역색인 + Okapi BM25 Top-K 엔진(`6,330 QPS`, `p99 170 µs`), `Arc<Item>` 64-Shard `RwLock`, Keyset 커서 페이징, Lock-free CAS RIF `503` 백프레셔, REST/gRPC 상수 시간 `API_KEY` 인증, `2.0 MB` 컨테이너 · Nix Flake · Argo CD + K8s HPA(`2 → 6` Pod 무중단 증설) 실측 검증
 - **[완료] Step 1-A — `crates/search-core` 독립 & 마이크로 벤치마크**: `SearchEngine`을 독립 순수 라이브러리 크레이트(`crates/search-core`)로 추출, `domain::constant_time_eq` 이동으로 `grpc-service → rust-api` 역의존 제거, `criterion` 벤치마크(`benches/bm25_bench.rs`) 및 CI `pull_request` / `clippy` / `cargo bench --no-run` 게이트 추가
-- **[완료] Step 1-B — 단일 프로세스 통합 & 과학 논문 분석기 & 200k 로더 (hardening 포함)**: 단일 프로세스 듀얼 포트(`GRPC_PORT` 설정 시 REST+gRPC 동일 `SearchEngine`·`LoadTracker` 공유, 양방향 조기 에러 전파, `SHUTDOWN_DRAIN_TIMEOUT_SECS` 기본 `15s` 상한, `localhost` 등 호스트명 바인딩), 기본 Fail-closed `WritePolicy`(루프백 예외 제거), gRPC `max_connection_age(300s)`/`max_connection_age_grace(30s)` 회수 · `64 KiB` 디코드 상한(`Code::OutOfRange`) · 스트림 본문 데드라인(`Code::DeadlineExceeded`) · 전역 연결/스트림 상한(`C=32`, `M=16`), 과학 논문 분석기(`TECH_TOKENS` 경계, 컴파일러 검증 `match` 영문 불용어 **73종**, 단일 `normalize_scientific_stem`, `U+212A` ASCII 폴딩), `arxiv-200k.jsonl` 스트리밍 로더(`take(128 KiB + 1)`, **`38,685 docs/s`**, `RSS 387.36 MB`), 워밍업 쓰기 게이트(`503 + Retry-After: 5` / `UNAVAILABLE`, 실패 시 `exit 1`), [deploy/arxiv-200k/deployment.yaml](deploy/arxiv-200k/deployment.yaml) 예제 + 코어 고정 7회 중앙값 실측(`server 0-3` / `loadgen 4-5`: `q=quantum` **`19,815 QPS`** / `p99 1.96 ms`; REST+gRPC 병행 `8,593 QPS` + `10,024 streams/s`)
+- **[완료] Step 1-B — 단일 프로세스 통합 & 과학 논문 분석기 & 200k 로더 (hardening 포함)**: 단일 프로세스 듀얼 포트(`GRPC_PORT` 설정 시 REST+gRPC 동일 `SearchEngine`·`LoadTracker` 공유, 양방향 조기 에러 전파, `SHUTDOWN_DRAIN_TIMEOUT_SECS` 기본 `15s` 상한, `localhost` 등 호스트명 바인딩), 기본 Fail-closed `WritePolicy`(루프백 예외 제거), gRPC `max_connection_age(300s)`/`max_connection_age_grace(30s)` 회수 · `64 KiB` 디코드 상한(`Code::OutOfRange`) · 스트림 본문 데드라인(`Code::DeadlineExceeded`) · 전역 연결/스트림 상한(`C=32`, `M=16`), 과학 논문 분석기(`TECH_TOKENS` 경계, 컴파일러 검증 `match` 영문 불용어 **73종**, 단일 `normalize_scientific_stem`, `U+212A` ASCII 폴딩), `arxiv-200k.jsonl` 스트리밍 로더(`take(128 KiB + 1)`, **`38,685 docs/s`**, `RSS 387.36 MB`), 워밍업 쓰기 게이트(`503 + Retry-After: 5` / `UNAVAILABLE`, 실패 시 `exit 1`), [deploy/arxiv-200k/deployment.yaml](deploy/arxiv-200k/deployment.yaml) 예제 + 코어 고정 7회 중앙값 실측(`server 0-3` / `loadgen 4-5`, `-r 0.00001`: `q=quantum` **`20,786 QPS`** / `p99 1.44 ms`, Keyset `94,316 QPS` / `p99 0.346 ms`, REST+gRPC 병행 `8,856 QPS` + `10,401 streams/s`, `MAX_CONCURRENCY=2` 공유 차단 `2,257,856`건 및 `rif=0` 복귀)
 - **[예정] Step 2 — `crates/opensearch-pipeline` (독립 설계)**: OpenSearch 과학 논문 전용 Custom Analyzer·매핑 튜닝, 20만 건 `arxiv-200k.jsonl` 비동기 스트리밍 `_bulk` 색인 파이프라인(메모리·처리량 프로파일링), LM 근거 탐색용 Hybrid Search(BM25 + Vector k-NN / RRF) 및 `search-core` vs `OpenSearch` 실측 비교
 
 ## 보안 설계
