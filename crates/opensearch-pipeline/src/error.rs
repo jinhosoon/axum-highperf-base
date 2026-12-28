@@ -35,9 +35,13 @@ pub enum PipelineError {
     },
 
     #[error(
-        "post-ingest document count mismatch: expected {expected} document(s), actual {actual}"
+        "post-ingest document count mismatch: expected {expected_min}..={expected_max} document(s), actual {actual}"
     )]
-    DocumentCountMismatch { expected: u64, actual: u64 },
+    DocumentCountMismatch {
+        expected_min: u64,
+        expected_max: u64,
+        actual: u64,
+    },
 
     #[error("upstream OpenSearch returned HTTP {status}: {body_preview}")]
     UpstreamStatus { status: u16, body_preview: String },

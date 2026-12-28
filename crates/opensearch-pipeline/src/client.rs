@@ -10,8 +10,8 @@ use serde_json::json;
 use tokio::sync::watch;
 
 use crate::bulk::{
-    build_ndjson_payload, extract_retryable_failures, is_retryable_status, BulkDocEntry,
-    BulkResponseBody,
+    build_ndjson_payload, extract_retryable_failures, is_retryable_status, BulkBatchOutcome,
+    BulkDocEntry, BulkResponseBody,
 };
 use crate::config::{AuthConfig, IndexName, OpenSearchConfig, MAX_BULK_RETRIES};
 use crate::error::{PipelineError, MAX_UPSTREAM_BODY_PREVIEW_BYTES};
@@ -234,7 +234,7 @@ impl OpenSearchClient {
         entries: Vec<BulkDocEntry>,
         max_retries: u32,
         initial_backoff_ms: u64,
-    ) -> Result<usize, PipelineError> {
+    ) -> Result<BulkBatchOutcome, PipelineError> {
         self.send_bulk_with_retry_cancel(index, entries, max_retries, initial_backoff_ms, None)
             .await
     }
@@ -247,9 +247,9 @@ impl OpenSearchClient {
         max_retries: u32,
         initial_backoff_ms: u64,
         mut cancel_rx: Option<watch::Receiver<bool>>,
-    ) -> Result<usize, PipelineError> {
+    ) -> Result<BulkBatchOutcome, PipelineError> {
         if entries.is_empty() {
-            return Ok(0);
+            return Ok(BulkBatchOutcome::default());
         }
         if max_retries > MAX_BULK_RETRIES {
             return Err(PipelineError::Config(format!(
@@ -258,7 +258,7 @@ impl OpenSearchClient {
         }
 
         let mut pending = entries;
-        let mut total_retried = 0usize;
+        let mut outcome = BulkBatchOutcome::default();
 
         for attempt in 0..=max_retries {
             if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
@@ -271,8 +271,10 @@ impl OpenSearchClient {
             match self.send_bulk_ndjson(index, payload).await {
                 Ok(bulk_resp) => {
                     let extracted = extract_retryable_failures(&pending, &bulk_resp)?;
+                    outcome.created_docs += extracted.created_docs;
+                    outcome.updated_docs += extracted.updated_docs;
                     if extracted.retry_entries.is_empty() {
-                        return Ok(total_retried);
+                        return Ok(outcome);
                     }
                     if attempt == max_retries {
                         return Err(PipelineError::BulkPartialFailure {
@@ -282,7 +284,7 @@ impl OpenSearchClient {
                             first_reason: extracted.first_reason,
                         });
                     }
-                    total_retried += extracted.retry_entries.len();
+                    outcome.retried_docs += extracted.retry_entries.len();
                     pending = extracted.retry_entries;
                 }
                 Err(PipelineError::UpstreamStatus {
@@ -296,7 +298,7 @@ impl OpenSearchClient {
                         preview = %body_preview,
                         "Transient HTTP status during _bulk; backing off"
                     );
-                    total_retried += pending.len();
+                    outcome.retried_docs += pending.len();
                 }
                 Err(PipelineError::Http(msg)) if attempt < max_retries => {
                     tracing::warn!(
@@ -305,7 +307,7 @@ impl OpenSearchClient {
                         error = %msg,
                         "Transient transport error during _bulk; backing off"
                     );
-                    total_retried += pending.len();
+                    outcome.retried_docs += pending.len();
                 }
                 Err(err) => return Err(err),
             }

@@ -96,7 +96,25 @@ pub struct BulkResponseBody {
 pub struct BulkItemResult {
     pub _id: Option<String>,
     pub status: u16,
+    #[serde(default)]
+    pub result: Option<String>,
     pub error: Option<BulkErrorDetail>,
+}
+
+/// Aggregated per-batch outcome counts returned by `_bulk` execution.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BulkBatchOutcome {
+    pub created_docs: usize,
+    pub updated_docs: usize,
+    pub retried_docs: usize,
+}
+
+impl BulkBatchOutcome {
+    fn add_assign(&mut self, other: Self) {
+        self.created_docs += other.created_docs;
+        self.updated_docs += other.updated_docs;
+        self.retried_docs += other.retried_docs;
+    }
 }
 
 /// Structured OpenSearch item error detail inside `_bulk` responses.
@@ -107,10 +125,12 @@ pub struct BulkErrorDetail {
     pub reason: Option<String>,
 }
 
-/// Extracted retryable subset and first observed failure metadata from a `_bulk` response.
+/// Extracted retryable subset and outcome counters from a `_bulk` response.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RetryExtraction {
     pub retry_entries: Vec<BulkDocEntry>,
+    pub created_docs: usize,
+    pub updated_docs: usize,
     pub first_doc_id: String,
     pub first_status: u16,
     pub first_reason: String,
@@ -142,6 +162,8 @@ pub fn extract_retryable_failures(
     }
 
     let mut retry_entries = Vec::new();
+    let mut created_docs = 0usize;
+    let mut updated_docs = 0usize;
     let mut first_retry_doc_id = String::new();
     let mut first_retry_status = 0u16;
     let mut first_retry_reason = String::new();
@@ -159,6 +181,13 @@ pub fn extract_retryable_failures(
         };
 
         if (200..300).contains(&result.status) {
+            match result.result.as_deref() {
+                Some("created") => created_docs += 1,
+                Some("updated") => updated_docs += 1,
+                None if result.status == 201 => created_docs += 1,
+                None => updated_docs += 1,
+                Some(_) => {}
+            }
             continue;
         }
 
@@ -201,6 +230,8 @@ pub fn extract_retryable_failures(
 
     Ok(RetryExtraction {
         retry_entries,
+        created_docs,
+        updated_docs,
         first_doc_id: first_retry_doc_id,
         first_status: first_retry_status,
         first_reason: first_retry_reason,
@@ -212,6 +243,8 @@ pub fn extract_retryable_failures(
 pub struct BulkIngestStats {
     pub total_docs: usize,
     pub batches: usize,
+    pub created_docs: usize,
+    pub updated_docs: usize,
     pub retried_docs: usize,
     pub bulk_elapsed_ms: u128,
     pub refresh_elapsed_ms: u128,
@@ -319,7 +352,7 @@ pub async fn ingest_jsonl_file_with_cancel(
         }
     }
 
-    let (total_docs, batches, retried_docs) = ingest_res?;
+    let (total_docs, batches, outcome) = ingest_res?;
     let bulk_elapsed_ms = total_started.elapsed().as_millis();
 
     let refresh_started = Instant::now();
@@ -327,10 +360,19 @@ pub async fn ingest_jsonl_file_with_cancel(
     let refresh_elapsed_ms = refresh_started.elapsed().as_millis();
 
     let verified_count = if let Some(before) = pre_count {
-        let expected = before.saturating_add(total_docs as u64);
+        let file_docs = total_docs as u64;
+        let (expected_min, expected_max) = if before == 0 {
+            (file_docs, file_docs)
+        } else {
+            (before.max(file_docs), before.saturating_add(file_docs))
+        };
         let actual = client.count(index).await?;
-        if actual != expected {
-            return Err(PipelineError::DocumentCountMismatch { expected, actual });
+        if !(expected_min..=expected_max).contains(&actual) {
+            return Err(PipelineError::DocumentCountMismatch {
+                expected_min,
+                expected_max,
+                actual,
+            });
         }
         Some(actual)
     } else {
@@ -342,7 +384,9 @@ pub async fn ingest_jsonl_file_with_cancel(
     Ok(BulkIngestStats {
         total_docs,
         batches,
-        retried_docs,
+        created_docs: outcome.created_docs,
+        updated_docs: outcome.updated_docs,
+        retried_docs: outcome.retried_docs,
         bulk_elapsed_ms,
         refresh_elapsed_ms,
         total_elapsed_ms,
@@ -357,20 +401,20 @@ async fn ingest_batches_inner(
     path_ref: &Path,
     cfg: &BulkIngestConfig,
     mut cancel_rx: watch::Receiver<bool>,
-) -> Result<(usize, usize, usize), PipelineError> {
+) -> Result<(usize, usize, BulkBatchOutcome), PipelineError> {
     let file = File::open(path_ref).await?;
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut line_buf = Vec::with_capacity(4 * 1024);
 
     let sem = Arc::new(Semaphore::new(cfg.max_in_flight_batches));
-    let mut join_set: JoinSet<Result<usize, PipelineError>> = JoinSet::new();
+    let mut join_set: JoinSet<Result<BulkBatchOutcome, PipelineError>> = JoinSet::new();
 
     let mut seen_ids = HashSet::new();
     let mut pending_batch: Vec<BulkDocEntry> = Vec::with_capacity(cfg.batch_docs);
     let mut pending_bytes = 0usize;
     let mut total_docs = 0usize;
     let mut batches = 0usize;
-    let mut retried_docs = 0usize;
+    let mut outcome = BulkBatchOutcome::default();
     let mut line_no = 0usize;
     let mut first_error: Option<PipelineError> = None;
 
@@ -466,7 +510,7 @@ async fn ingest_batches_inner(
                 first_error = Some(err);
                 break;
             }
-            if let Err(err) = reap_finished_tasks(&mut join_set, &mut retried_docs) {
+            if let Err(err) = reap_finished_tasks(&mut join_set, &mut outcome) {
                 first_error = Some(err);
                 break;
             }
@@ -477,27 +521,33 @@ async fn ingest_batches_inner(
         total_docs += 1;
     }
 
-    if first_error.is_none() && !pending_batch.is_empty() && !*cancel_rx.borrow() {
-        batches += 1;
-        if let Err(err) = spawn_bulk_batch(
-            &sem,
-            &mut join_set,
-            client.clone(),
-            index.clone(),
-            pending_batch,
-            cfg,
-            &mut cancel_rx,
-        )
-        .await
-        {
-            first_error = Some(err);
+    if first_error.is_none() && !pending_batch.is_empty() {
+        if *cancel_rx.borrow() {
+            first_error = Some(PipelineError::Cancelled(
+                "ingestion cancelled before flushing final pending batch".into(),
+            ));
+        } else {
+            batches += 1;
+            if let Err(err) = spawn_bulk_batch(
+                &sem,
+                &mut join_set,
+                client.clone(),
+                index.clone(),
+                pending_batch,
+                cfg,
+                &mut cancel_rx,
+            )
+            .await
+            {
+                first_error = Some(err);
+            }
         }
     }
 
     // Always wait for already-spawned in-flight requests/permits to finish before returning.
     while let Some(res) = join_set.join_next().await {
         match map_join_result(res) {
-            Ok(r) => retried_docs += r,
+            Ok(batch_out) => outcome.add_assign(batch_out),
             Err(err) => {
                 if first_error.is_none() {
                     first_error = Some(err);
@@ -510,12 +560,12 @@ async fn ingest_batches_inner(
         return Err(err);
     }
 
-    Ok((total_docs, batches, retried_docs))
+    Ok((total_docs, batches, outcome))
 }
 
 async fn spawn_bulk_batch(
     sem: &Arc<Semaphore>,
-    join_set: &mut JoinSet<Result<usize, PipelineError>>,
+    join_set: &mut JoinSet<Result<BulkBatchOutcome, PipelineError>>,
     client: OpenSearchClient,
     index: IndexName,
     batch: Vec<BulkDocEntry>,
@@ -559,18 +609,18 @@ async fn spawn_bulk_batch(
 }
 
 fn reap_finished_tasks(
-    join_set: &mut JoinSet<Result<usize, PipelineError>>,
-    retried_docs: &mut usize,
+    join_set: &mut JoinSet<Result<BulkBatchOutcome, PipelineError>>,
+    outcome: &mut BulkBatchOutcome,
 ) -> Result<(), PipelineError> {
     while let Some(res) = join_set.try_join_next() {
-        *retried_docs += map_join_result(res)?;
+        outcome.add_assign(map_join_result(res)?);
     }
     Ok(())
 }
 
 fn map_join_result(
-    res: Result<Result<usize, PipelineError>, tokio::task::JoinError>,
-) -> Result<usize, PipelineError> {
+    res: Result<Result<BulkBatchOutcome, PipelineError>, tokio::task::JoinError>,
+) -> Result<BulkBatchOutcome, PipelineError> {
     match res {
         Ok(inner) => inner,
         Err(join_err) => Err(PipelineError::Config(format!(

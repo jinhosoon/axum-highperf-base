@@ -1,6 +1,6 @@
 # ⚠️ 로컬 개발·테스트 전용 구성 (프로덕션 사용 금지)
 # 보안 플러그인(TLS 및 인증)이 비활성화되어 있으며 127.0.0.1 루프백에만 바인딩됩니다.
-# 프로덕션 배포에는 TLS·전용 계정·NetworkPolicy가 적용된 deploy/opensearch-k8s/를 사용합니다.
+# 프로덕션 배포용 TLS·전용 계정·NetworkPolicy 매니페스트(deploy/opensearch-k8s/)는 후속 단계에서 추가할 예정입니다.
 #
 # Fixed image digest (verified 2026-12-28):
 # opensearchproject/opensearch@sha256:e4376b22e50c281676aba06a35eefcb28c6481d956ac751c71f2a4551eb4a108

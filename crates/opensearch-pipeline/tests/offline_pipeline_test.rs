@@ -9,7 +9,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, head, post, put};
 use axum::{Json, Router};
-use opensearch_pipeline::bulk::ingest_jsonl_file;
+use opensearch_pipeline::bulk::{ingest_jsonl_file, ingest_jsonl_file_with_cancel};
 use opensearch_pipeline::cli::run_from_args;
 use opensearch_pipeline::client::OpenSearchClient;
 use opensearch_pipeline::config::{BulkIngestConfig, IndexName, OpenSearchConfig};
@@ -226,12 +226,22 @@ async fn handle_bulk(
                     }
                 }
             }));
+        } else if let Some((_, existing)) = s.injected_docs.iter_mut().find(|(k, _)| k == &id) {
+            *existing = doc;
+            items.push(json!({
+                "index": {
+                    "_id": id,
+                    "status": 200,
+                    "result": "updated"
+                }
+            }));
         } else {
             s.injected_docs.push((id.clone(), doc));
             items.push(json!({
                 "index": {
                     "_id": id,
-                    "status": 201
+                    "status": 201,
+                    "result": "created"
                 }
             }));
         }
@@ -482,6 +492,8 @@ async fn mock_ingest_retries_only_429_verifies_count_and_detects_mismatch_or_dup
         .expect("partial 429 retry and count check should succeed");
     assert_eq!(stats.total_docs, 5);
     assert_eq!(stats.batches, 2);
+    assert_eq!(stats.created_docs, 5);
+    assert_eq!(stats.updated_docs, 0);
     assert_eq!(stats.retried_docs, 1);
     assert_eq!(stats.verified_count, Some(5));
 
@@ -494,17 +506,17 @@ async fn mock_ingest_retries_only_429_verifies_count_and_detects_mismatch_or_dup
         assert_eq!(s.bulk_requests[1], vec!["0704.0002"]);
     }
 
-    // Count mismatch must fail cleanly
-    state.lock().await.count_override = Some(999);
-    // Reset injected docs & bulk_requests? Count_override returns 999 both pre & post (999 + 5 != 999)!
+    // Count mismatch must fail cleanly (before=3, file_docs=5 -> expected 5..=8, actual=3)
+    state.lock().await.count_override = Some(3);
     let mismatch_err = ingest_jsonl_file(&client, &index, &tmp_path, &bulk_cfg)
         .await
         .unwrap_err();
     assert!(matches!(
         mismatch_err,
         PipelineError::DocumentCountMismatch {
-            expected: 1004,
-            actual: 999
+            expected_min: 5,
+            expected_max: 8,
+            actual: 3
         }
     ));
     let _ = std::fs::remove_file(&tmp_path);
@@ -798,6 +810,173 @@ async fn cli_ingest_sigterm_subprocess_cancels_cleanly_and_restores_refresh() {
     );
     assert_eq!(state.lock().await.refresh_intervals, vec!["-1", "1s"]);
     assert_eq!(state.lock().await.refresh_calls, 0);
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn mock_reingest_same_file_twice_and_resume_after_cancel_succeed() {
+    let state = Arc::new(Mutex::new(MockState {
+        index_created: true,
+        ..Default::default()
+    }));
+    let (addr, server_handle) = spawn_mock_opensearch(state.clone()).await;
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "step2a_reingest_{}.jsonl",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut jsonl = String::new();
+    for (idx, (title, content)) in REAL_ARXIV_PAPERS.iter().enumerate() {
+        let rec = json!({
+            "arxiv_id": format!("0704.000{}", idx + 1),
+            "categories": "['hep-ph']",
+            "title": title,
+            "content": content
+        });
+        jsonl.push_str(&rec.to_string());
+        jsonl.push('\n');
+    }
+    std::fs::write(&tmp_path, &jsonl).unwrap();
+
+    let cfg = OpenSearchConfig::new_insecure_http(format!("http://{addr}")).unwrap();
+    let client = OpenSearchClient::new(cfg).unwrap();
+    let index = IndexName::try_new("arxiv_reingest").unwrap();
+    let bulk_cfg = BulkIngestConfig {
+        batch_docs: 2,
+        max_in_flight_batches: 1,
+        disable_refresh_during_ingest: true,
+        verify_document_count: true,
+        ..Default::default()
+    };
+
+    // 1. Same file twice -> 1st creates all 5, 2nd updates all 5, count stays 5
+    let first = ingest_jsonl_file(&client, &index, &tmp_path, &bulk_cfg)
+        .await
+        .unwrap();
+    assert_eq!(first.created_docs, 5);
+    assert_eq!(first.updated_docs, 0);
+    assert_eq!(first.verified_count, Some(5));
+
+    let second = ingest_jsonl_file(&client, &index, &tmp_path, &bulk_cfg)
+        .await
+        .unwrap();
+    assert_eq!(second.created_docs, 0);
+    assert_eq!(second.updated_docs, 5);
+    assert_eq!(second.verified_count, Some(5));
+
+    // 2. Partial cancel on fresh index, then re-ingest remaining+existing docs -> succeeds
+    {
+        let mut s = state.lock().await;
+        s.injected_docs.clear();
+        s.bulk_requests.clear();
+        s.delay_bulk_ms = 120;
+    }
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let cancel_state = state.clone();
+    tokio::spawn(async move {
+        for _ in 0..50 {
+            if !cancel_state.lock().await.injected_docs.is_empty() {
+                let _ = cancel_tx.send(true);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+
+    let cancel_err =
+        ingest_jsonl_file_with_cancel(&client, &index, &tmp_path, &bulk_cfg, cancel_rx)
+            .await
+            .unwrap_err();
+    assert!(matches!(cancel_err, PipelineError::Cancelled(_)));
+    let partial_len = state.lock().await.injected_docs.len();
+    assert!((1..5).contains(&partial_len), "partial_len={partial_len}");
+
+    state.lock().await.delay_bulk_ms = 0;
+    let resumed = ingest_jsonl_file(&client, &index, &tmp_path, &bulk_cfg)
+        .await
+        .expect("re-ingesting after partial cancel must succeed");
+    let _ = std::fs::remove_file(&tmp_path);
+
+    assert_eq!(resumed.total_docs, 5);
+    assert_eq!(resumed.created_docs + resumed.updated_docs, 5);
+    assert_eq!(resumed.updated_docs, partial_len);
+    assert_eq!(resumed.created_docs, 5 - partial_len);
+    assert_eq!(resumed.verified_count, Some(5));
+
+    server_handle.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mock_ingest_cancelled_at_eof_with_unsent_pending_batch_returns_cancelled() {
+    use tokio::io::AsyncWriteExt;
+
+    let state = Arc::new(Mutex::new(MockState {
+        index_created: true,
+        ..Default::default()
+    }));
+    let (addr, server_handle) = spawn_mock_opensearch(state.clone()).await;
+
+    let fifo_path = std::env::temp_dir().join(format!(
+        "step2a_eof_cancel_{}.fifo",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mkfifo_status = Command::new("mkfifo")
+        .arg(&fifo_path)
+        .status()
+        .expect("create FIFO");
+    assert!(mkfifo_status.success());
+
+    let cfg = OpenSearchConfig::new_insecure_http(format!("http://{addr}")).unwrap();
+    let client = OpenSearchClient::new(cfg).unwrap();
+    let index = IndexName::try_new("arxiv_eof_cancel").unwrap();
+    let bulk_cfg = BulkIngestConfig {
+        batch_docs: 10,
+        disable_refresh_during_ingest: true,
+        verify_document_count: false,
+        ..Default::default()
+    };
+
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let ingest_path = fifo_path.clone();
+    let ingest_handle = tokio::spawn(async move {
+        ingest_jsonl_file_with_cancel(&client, &index, &ingest_path, &bulk_cfg, cancel_rx).await
+    });
+
+    let rec = json!({
+        "arxiv_id": "0704.0001",
+        "categories": "['hep-ph']",
+        "title": REAL_ARXIV_PAPERS[0].0,
+        "content": REAL_ARXIV_PAPERS[0].1
+    });
+    let mut writer = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(&fifo_path)
+        .await
+        .expect("open FIFO for write");
+    writer
+        .write_all(format!("{rec}\n").as_bytes())
+        .await
+        .expect("write single line");
+    writer.flush().await.expect("flush FIFO");
+
+    // Allow reader to buffer the single line into `pending_batch` and block awaiting next line/EOF
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let _ = cancel_tx.send(true);
+    drop(writer);
+
+    let res = ingest_handle.await.expect("join ingest task");
+    let _ = std::fs::remove_file(&fifo_path);
+
+    assert!(
+        matches!(res, Err(PipelineError::Cancelled(_))),
+        "expected Cancelled on unsent pending_batch at EOF, got {res:?}"
+    );
+    let s = state.lock().await;
+    assert!(s.bulk_requests.is_empty());
+    assert_eq!(s.refresh_intervals, vec!["-1", "1s"]);
+    assert_eq!(s.refresh_calls, 0);
 
     server_handle.abort();
 }

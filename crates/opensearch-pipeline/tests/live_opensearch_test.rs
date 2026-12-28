@@ -123,11 +123,13 @@ async fn live_bulk_ingest_search_filter_explain_and_strict_mapping() {
             .collect();
 
         let entries = documents_to_bulk_entries(&docs).unwrap();
-        let retried = client
+        let outcome = client
             .send_bulk_with_retry(&index, entries, 2, 50)
             .await
             .expect("live _bulk succeed");
-        assert_eq!(retried, 0);
+        assert_eq!(outcome.retried_docs, 0);
+        assert_eq!(outcome.created_docs, 5);
+        assert_eq!(outcome.updated_docs, 0);
         client.refresh_index(&index).await.unwrap();
 
         assert_eq!(client.count(&index).await.unwrap(), 5);
@@ -208,9 +210,21 @@ async fn live_bulk_ingest_search_filter_explain_and_strict_mapping() {
             ingest_jsonl_file(&client, &index, &tmp_path, &BulkIngestConfig::default())
                 .await
                 .unwrap();
-        let _ = std::fs::remove_file(&tmp_path);
         assert_eq!(stats.total_docs, 5);
+        assert_eq!(stats.created_docs, 5);
+        assert_eq!(stats.updated_docs, 0);
         assert_eq!(stats.verified_count, Some(10));
+
+        // Re-ingesting the exact same file succeeds and reports updated_docs == 5
+        let stats_again: BulkIngestStats =
+            ingest_jsonl_file(&client, &index, &tmp_path, &BulkIngestConfig::default())
+                .await
+                .unwrap();
+        let _ = std::fs::remove_file(&tmp_path);
+        assert_eq!(stats_again.total_docs, 5);
+        assert_eq!(stats_again.created_docs, 0);
+        assert_eq!(stats_again.updated_docs, 5);
+        assert_eq!(stats_again.verified_count, Some(10));
         assert_eq!(client.count(&index).await.unwrap(), 10);
     })
     .await;

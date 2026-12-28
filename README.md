@@ -109,7 +109,7 @@ Arch Linux 환경에서 `release` 프로파일(`opt-level = 3`, `lto = true`, `c
 
 ### 왜 Elasticsearch가 아니라 OpenSearch인가 & 200,000건 3-엔진 키워드 실측 비교 (`9b631a0`)
 
-#### 왜 Elasticsearch가 아니라 OpenSearch인가 (`3-0` 확정)
+#### 왜 Elasticsearch가 아니라 OpenSearch인가
 - **확정 엔진**: **OpenSearch `3.10.1`** (`opensearchproject/opensearch@sha256:e4376b22e50c281676aba06a35eefcb28c6481d956ac751c71f2a4551eb4a108`, Lucene `10.6.0`).
 - **핵심 결정 이유**: 추후 하이브리드 검색에 쓸 **내장 RRF(Reciprocal Rank Fusion)**가 OpenSearch에는 무료로 기본 포함되어 있는 반면, Elasticsearch `9.5.9`에서는 Enterprise 라이선스가 필요합니다(체험판 미사용 원칙).
 - **키워드 검색 & 적재 해석**: 20만 건 `arxiv-200k.jsonl` 7회 중앙값에서 OpenSearch `3.10.1`이 Elasticsearch `9.5.9` (무료 Basic) 대비 QPS가 `6~14%` 높고 `p99`가 `3~10%` 짧았으나 실행 간 편차 범위이므로 엔진 선택 근거로 사용하지 않았습니다. 또한 적재 시간(`38,271 ms` vs `74,425 ms`)은 **1회 측정** 결과이며 적재 직후 세그먼트 수가 OpenSearch `2개`, Elasticsearch `6개`로 달랐으므로 우열을 단정하지 않습니다.
@@ -178,7 +178,7 @@ API_KEY=<YOUR_SECRET> GRPC_PORT=50051 cargo run --release -p rust-api
 # (선택) 초기 JSONL 논문 코퍼스 스트리밍 적재 + /ready 워밍업 게이트 활성화
 API_KEY=<YOUR_SECRET> MAX_IN_MEMORY_ITEMS=250000 INITIAL_CORPUS_JSONL=local-labs/datasets/arxiv-200k.jsonl GRPC_PORT=50051 cargo run --release -p rust-api
 
-# [Step 2-A] 로컬 OpenSearch 3.10.1 실행 (개발 전용, http://127.0.0.1:9200, 보안 플러그인 비활성)
+# 로컬 OpenSearch 3.10.1 실행 (개발 전용, http://127.0.0.1:9200, 보안 플러그인 비활성)
 docker compose -f deploy/opensearch-local/compose.yaml up -d
 OPENSEARCH_ALLOW_INSECURE=1 OPENSEARCH_URL=http://127.0.0.1:9200 cargo run --release -p opensearch-pipeline -- create-index --index arxiv_v1 --shards 1 --replicas 0
 OPENSEARCH_ALLOW_INSECURE=1 OPENSEARCH_URL=http://127.0.0.1:9200 cargo run --release -p opensearch-pipeline -- ingest --index arxiv_v1 --file local-labs/datasets/arxiv-200k.jsonl
@@ -360,8 +360,13 @@ curl http://localhost:8080/internal/probe
 - **[완료] Step 1-A — `crates/search-core` 독립 & 마이크로 벤치마크**: `SearchEngine`을 독립 순수 라이브러리 크레이트(`crates/search-core`)로 추출, `domain::constant_time_eq` 이동으로 `grpc-service → rust-api` 역의존 제거, `criterion` 벤치마크(`benches/bm25_bench.rs`) 및 CI `pull_request` / `clippy` / `cargo bench --no-run` 게이트 추가
 - **[완료] Step 1-B — 단일 프로세스 통합 & 과학 논문 분석기 & 200k 로더 (hardening 포함)**: 단일 프로세스 듀얼 포트(`GRPC_PORT` 설정 시 REST+gRPC 동일 `SearchEngine`·`LoadTracker` 공유, 양방향 조기 에러 전파, `SHUTDOWN_DRAIN_TIMEOUT_SECS` 기본 `15s` 상한, `localhost` 등 호스트명 바인딩), 기본 Fail-closed `WritePolicy`(루프백 예외 제거), gRPC `max_connection_age(300s)`/`max_connection_age_grace(30s)` 회수 · `64 KiB` 디코드 상한(`Code::OutOfRange`) · 스트림 본문 데드라인(`Code::DeadlineExceeded`) · 전역 연결/스트림 상한(`C=32`, `M=16`), 과학 논문 분석기(`TECH_TOKENS` 경계, 컴파일러 검증 `match` 영문 불용어 **73종**, 단일 `normalize_scientific_stem`, `U+212A` ASCII 폴딩), `arxiv-200k.jsonl` 스트리밍 로더(`take(128 KiB + 1)`, **`40,642 docs/s`**, `RSS 389.84 MB`), 워밍업 쓰기 게이트(`503 + Retry-After: 5` / `UNAVAILABLE`, 실패 시 `exit 1`), [deploy/arxiv-200k/deployment.yaml](deploy/arxiv-200k/deployment.yaml) 예제 + 코어 고정 7회 중앙값 실측(`server 0-3` / `loadgen 4-5`, `-r 0.00001`: `q=quantum` **`20,786 QPS`** / `p99 1.44 ms`, Keyset `94,316 QPS` / `p99 0.346 ms`, REST+gRPC 병행 `8,856 QPS` + `10,401 streams/s`, `MAX_CONCURRENCY=2` 공유 차단 `2,257,856`건 및 `rif=0` 복귀)
 - **[진행 중] Step 2 — `crates/opensearch-pipeline` (OpenSearch `3.10.1` 확정, 독립 설계)**:
-  - `3-0` & `2-A` (**구현·실측 완료**, `feat/step2a-opensearch-lexical`): `ItemRepository`/`rust-api` 비의존 크레이트, 과학 논문 Custom Analyzer(`TECH_TOKENS`, `word_delimiter_graph`, 73종 불용어, `porter_stem`) 및 `dynamic: "strict"` 매핑, 스트리밍 `_bulk` 적재기(`128 KiB` 라인 캡, 항목별 `429` 재시도, `SIGINT`/`SIGTERM` `refresh_interval` 복구, `_count` 검증), BM25 Query DSL/`_explain`, OpenSearch `3.10.1` vs ES `9.5.9 Basic` vs `search-core` 20만 건 키워드 비교
-  - 후속 PR (**예정**): `3-B` k-NN Vector(384차원 `bge-small-en-v1.5`) + 내장 Hybrid RRF, `3-C` 쓰기 REST API(`crates/opensearch-api`), `3-D` Kubernetes StatefulSet/TLS 배포, `3-E` BEIR SciFact 품질 평가 및 비교
+  - **엔진 비교·확정 및 어휘 파이프라인·스트리밍 `_bulk` 적재기** (**구현·실측 완료**, `feat/step2a-opensearch-lexical`): `ItemRepository`/`rust-api` 비의존 크레이트, 과학 논문 Custom Analyzer(`TECH_TOKENS`, `word_delimiter_graph`, 73종 불용어, `porter_stem`) 및 `dynamic: "strict"` 매핑, 스트리밍 `_bulk` 적재기(`128 KiB` 라인 캡, 항목별 `429` 재시도, `SIGINT`/`SIGTERM` `refresh_interval` 복구, `_count` 검증), BM25 Query DSL/`_explain`, OpenSearch `3.10.1` vs ES `9.5.9 Basic` vs `search-core` 20만 건 키워드 비교
+  - **예정**:
+    - alias 기반 색인 생애주기 명령(`init` · `upsert` · `delete` · `rebuild`) — 아직 미구현이며 쓰기 REST API 추가 전에 도입 예정
+    - 벡터 k-NN(`384`차원 `bge-small-en-v1.5`) 및 내장 Hybrid RRF 검색
+    - 논문 추가·수정·삭제 쓰기 REST API (`crates/opensearch-api`)
+    - Kubernetes StatefulSet·TLS·보안 플러그인 활성화 배포 (`deploy/opensearch-k8s/`)
+    - BEIR SciFact 검색 품질 평가 및 최종 비교 측정
 
 ## 보안 설계
 
