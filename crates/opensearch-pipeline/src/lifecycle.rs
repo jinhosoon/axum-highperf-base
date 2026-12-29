@@ -1,9 +1,9 @@
 //! Alias-based OpenSearch lifecycle commands (`init`, `upsert`, `delete`, `status`).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use jiff::{tz::TimeZone, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -14,10 +14,10 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::bulk::{
-    ingest_batches_inner, ingest_jsonl_file_with_cancel, wait_for_cancel, BulkBatchOutcome,
-    BulkIngestStats,
+    ingest_batches_inner, ingest_jsonl_file_with_cancel, restore_refresh_interval_with_retry,
+    wait_for_cancel, BulkBatchOutcome, BulkIngestStats,
 };
-use crate::client::OpenSearchClient;
+use crate::client::{OpenSearchClient, SwapAliasError};
 use crate::config::{BulkIngestConfig, IndexName};
 use crate::error::PipelineError;
 use crate::model::{validate_doc_id, MAX_JSONL_LINE_BYTES};
@@ -67,6 +67,92 @@ pub struct UnlockAliasResult {
     pub alias: String,
     pub index: String,
     pub unlocked: bool,
+}
+
+/// Output returned by [`rebuild_alias`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RebuildAliasResult {
+    pub alias: String,
+    pub old_index: String,
+    pub new_index: String,
+    pub doc_count: u64,
+    pub shards: u32,
+    pub replicas: u32,
+    pub total_elapsed_ms: u128,
+    pub write_blocked_elapsed_ms: u128,
+    pub old_index_note: String,
+}
+
+const UNLOCK_MAX_ATTEMPTS: u32 = 3;
+const UNLOCK_RETRY_DELAY_MS: u64 = 100;
+const REINDEX_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+struct WriteBlockGuard {
+    armed: bool,
+    client: OpenSearchClient,
+    index: IndexName,
+}
+
+impl WriteBlockGuard {
+    fn new(client: OpenSearchClient, index: IndexName) -> Self {
+        Self {
+            armed: true,
+            client,
+            index,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for WriteBlockGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let client = self.client.clone();
+            let index = self.index.clone();
+            handle.spawn(async move {
+                if let Err(err) = unlock_index_write_with_retry(&client, &index).await {
+                    tracing::warn!(
+                        error = %err,
+                        index = %index,
+                        "Failed to unlock write block after dropped rebuild future"
+                    );
+                }
+            });
+        }
+    }
+}
+
+async fn unlock_index_write_with_retry(
+    client: &OpenSearchClient,
+    index: &IndexName,
+) -> Result<(), PipelineError> {
+    let mut last_err = None;
+    for attempt in 1..=UNLOCK_MAX_ATTEMPTS {
+        match client.unlock_index_write(index).await {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < UNLOCK_MAX_ATTEMPTS {
+                    tokio::time::sleep(Duration::from_millis(
+                        UNLOCK_RETRY_DELAY_MS * u64::from(attempt),
+                    ))
+                    .await;
+                }
+            }
+        }
+    }
+    let detail = last_err
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| "unknown error".into());
+    Err(PipelineError::Http(format!(
+        "failed to unlock index '{index}' after {UNLOCK_MAX_ATTEMPTS} attempts ({detail}); inspect with status and run unlock once rebuild has exited"
+    )))
 }
 
 /// Read-only operational status returned by [`alias_status`].
@@ -633,5 +719,407 @@ pub async fn unlock_alias_write(
         alias: alias.as_str().to_string(),
         index: index.as_str().to_string(),
         unlocked: true,
+    })
+}
+
+async fn cleanup_unlock_with_guard(
+    client: &OpenSearchClient,
+    old_index: &IndexName,
+    guard: &mut WriteBlockGuard,
+    base_err: PipelineError,
+) -> PipelineError {
+    match unlock_index_write_with_retry(client, old_index).await {
+        Ok(()) => {
+            guard.disarm();
+            base_err
+        }
+        Err(unlock_err) => {
+            guard.disarm();
+            PipelineError::Validation(format!(
+                "{base_err} | AND unlock failed on '{old_index}': {unlock_err}"
+            ))
+        }
+    }
+}
+
+async fn cancel_matching_reindex_tasks(
+    client: &OpenSearchClient,
+    old_index: &IndexName,
+    new_index: &IndexName,
+) {
+    if let Ok(tasks) = client.list_active_reindex_tasks().await {
+        let old_marker = format!("[{old_index}]");
+        let new_marker = format!("[{new_index}]");
+        for task in tasks {
+            if task.description.contains(&old_marker) && task.description.contains(&new_marker) {
+                let _ = client.cancel_task(&task.task_id).await;
+            }
+        }
+    }
+}
+
+/// Rebuilds the single backing index behind `alias` into a freshly created index with the latest
+/// mapping/analyzer while keeping search online and blocking writes until atomic swap completes.
+pub async fn rebuild_alias(
+    client: &OpenSearchClient,
+    alias: &IndexName,
+    cancel_rx: watch::Receiver<bool>,
+) -> Result<RebuildAliasResult, PipelineError> {
+    rebuild_alias_with_poll(client, alias, cancel_rx, REINDEX_POLL_INTERVAL).await
+}
+
+/// Same as [`rebuild_alias`] with an explicit `_reindex` task polling interval.
+pub async fn rebuild_alias_with_poll(
+    client: &OpenSearchClient,
+    alias: &IndexName,
+    mut cancel_rx: watch::Receiver<bool>,
+    poll_interval: Duration,
+) -> Result<RebuildAliasResult, PipelineError> {
+    let total_started = Instant::now();
+
+    // Step 1: resolve single old backing index; refuse if already write-blocked.
+    let old_index = require_single_alias_target(client, alias).await?;
+    let old_settings = client.get_index_settings_summary(&old_index).await?;
+    if old_settings.write_blocked {
+        return Err(PipelineError::Validation(format!(
+            "alias '{alias}' backing index '{old_index}' is already write-blocked ({:?}); inspect with status and resolve with unlock before rebuild",
+            old_settings.write_blocks
+        )));
+    }
+    let shards = old_settings.number_of_shards;
+    let replicas = old_settings.number_of_replicas;
+
+    // Step 2: create new index copying shard/replica counts with refresh_interval = "-1".
+    let new_index = generate_backing_index_name(alias)?;
+    client
+        .create_scientific_index_with_refresh(&new_index, shards, replicas, "-1")
+        .await?;
+
+    // Step 3: arm WriteBlockGuard BEFORE sending _block/write so timeout/partial ack/drop unlocks.
+    let mut guard = WriteBlockGuard::new(client.clone(), old_index.clone());
+    let blocked_started = Instant::now();
+    if let Err(err) = client.block_index_write(&old_index).await {
+        return Err(cleanup_unlock_with_guard(
+            client,
+            &old_index,
+            &mut guard,
+            annotate_leftover_index(err, &new_index),
+        )
+        .await);
+    }
+
+    // Step 4: refresh old index, record doc count and all primary shard max_seq_no values.
+    if let Err(err) = client.refresh_index(&old_index).await {
+        return Err(cleanup_unlock_with_guard(
+            client,
+            &old_index,
+            &mut guard,
+            annotate_leftover_index(err, &new_index),
+        )
+        .await);
+    }
+    let old_count = match client.count(&old_index).await {
+        Ok(c) => c,
+        Err(err) => {
+            return Err(cleanup_unlock_with_guard(
+                client,
+                &old_index,
+                &mut guard,
+                annotate_leftover_index(err, &new_index),
+            )
+            .await);
+        }
+    };
+    let old_seq_nos: BTreeMap<u32, i64> = match client.get_primary_max_seq_nos(&old_index).await {
+        Ok(m) => m,
+        Err(err) => {
+            return Err(cleanup_unlock_with_guard(
+                client,
+                &old_index,
+                &mut guard,
+                annotate_leftover_index(err, &new_index),
+            )
+            .await);
+        }
+    };
+    if old_seq_nos.len() != shards as usize {
+        let err = PipelineError::Validation(format!(
+            "primary shard count mismatch on '{old_index}': expected {shards}, got {} ({old_seq_nos:?})",
+            old_seq_nos.len()
+        ));
+        return Err(cleanup_unlock_with_guard(
+            client,
+            &old_index,
+            &mut guard,
+            annotate_leftover_index(err, &new_index),
+        )
+        .await);
+    }
+
+    if *cancel_rx.borrow() {
+        let err = PipelineError::Cancelled("rebuild cancelled before starting _reindex".into());
+        return Err(cleanup_unlock_with_guard(
+            client,
+            &old_index,
+            &mut guard,
+            annotate_leftover_index(err, &new_index),
+        )
+        .await);
+    }
+
+    // Step 5: start async _reindex (op_type: create) and poll until completion.
+    let task_id = match client.start_reindex_async(&old_index, &new_index).await {
+        Ok(id) => id,
+        Err(err) => {
+            cancel_matching_reindex_tasks(client, &old_index, &new_index).await;
+            return Err(cleanup_unlock_with_guard(
+                client,
+                &old_index,
+                &mut guard,
+                annotate_leftover_index(err, &new_index),
+            )
+            .await);
+        }
+    };
+
+    loop {
+        if *cancel_rx.borrow() {
+            let _ = client.cancel_task(&task_id).await;
+            let err = PipelineError::Cancelled(format!(
+                "rebuild cancelled during _reindex task '{task_id}'"
+            ));
+            return Err(cleanup_unlock_with_guard(
+                client,
+                &old_index,
+                &mut guard,
+                annotate_leftover_index(err, &new_index),
+            )
+            .await);
+        }
+
+        let status = match client.get_task_status(&task_id).await {
+            Ok(s) => s,
+            Err(err) => {
+                let _ = client.cancel_task(&task_id).await;
+                return Err(cleanup_unlock_with_guard(
+                    client,
+                    &old_index,
+                    &mut guard,
+                    annotate_leftover_index(err, &new_index),
+                )
+                .await);
+            }
+        };
+
+        if status.completed {
+            if let Some(err_detail) = status.error {
+                let err = PipelineError::upstream(
+                    502,
+                    &format!("_reindex task '{task_id}' failed: {err_detail}"),
+                );
+                return Err(cleanup_unlock_with_guard(
+                    client,
+                    &old_index,
+                    &mut guard,
+                    annotate_leftover_index(err, &new_index),
+                )
+                .await);
+            }
+            if !status.failures.is_empty() || status.version_conflicts > 0 {
+                let err = PipelineError::Validation(format!(
+                    "_reindex task '{task_id}' reported {} failure(s) and {} version_conflict(s)",
+                    status.failures.len(),
+                    status.version_conflicts
+                ));
+                return Err(cleanup_unlock_with_guard(
+                    client,
+                    &old_index,
+                    &mut guard,
+                    annotate_leftover_index(err, &new_index),
+                )
+                .await);
+            }
+            break;
+        }
+
+        tokio::select! {
+            () = wait_for_cancel(&mut cancel_rx) => {
+                let _ = client.cancel_task(&task_id).await;
+                let err = PipelineError::Cancelled(format!(
+                    "rebuild cancelled while polling _reindex task '{task_id}'"
+                ));
+                return Err(cleanup_unlock_with_guard(
+                    client,
+                    &old_index,
+                    &mut guard,
+                    annotate_leftover_index(err, &new_index),
+                )
+                .await);
+            }
+            _ = tokio::time::sleep(poll_interval) => {}
+        }
+    }
+
+    // Step 6: restore new index refresh_interval="1s", refresh, verify exact doc count.
+    if let Err(err) = restore_refresh_interval_with_retry(client, &new_index).await {
+        return Err(cleanup_unlock_with_guard(
+            client,
+            &old_index,
+            &mut guard,
+            annotate_leftover_index(err, &new_index),
+        )
+        .await);
+    }
+    if let Err(err) = client.refresh_index(&new_index).await {
+        return Err(cleanup_unlock_with_guard(
+            client,
+            &old_index,
+            &mut guard,
+            annotate_leftover_index(err, &new_index),
+        )
+        .await);
+    }
+    let new_count = match client.count(&new_index).await {
+        Ok(c) => c,
+        Err(err) => {
+            return Err(cleanup_unlock_with_guard(
+                client,
+                &old_index,
+                &mut guard,
+                annotate_leftover_index(err, &new_index),
+            )
+            .await);
+        }
+    };
+    if new_count != old_count {
+        let err = PipelineError::Validation(format!(
+            "rebuild doc count mismatch: old '{old_index}'={old_count}, new '{new_index}'={new_count}"
+        ));
+        return Err(cleanup_unlock_with_guard(
+            client,
+            &old_index,
+            &mut guard,
+            annotate_leftover_index(err, &new_index),
+        )
+        .await);
+    }
+
+    // Step 7: pre-swap re-verification (old still locked AND every primary shard max_seq_no unchanged).
+    let pre_swap_settings = match client.get_index_settings_summary(&old_index).await {
+        Ok(s) => s,
+        Err(err) => {
+            return Err(cleanup_unlock_with_guard(
+                client,
+                &old_index,
+                &mut guard,
+                annotate_leftover_index(err, &new_index),
+            )
+            .await);
+        }
+    };
+    if !pre_swap_settings.write_block_active {
+        let err = PipelineError::Validation(format!(
+            "pre-swap check failed: '{old_index}' is no longer write-blocked"
+        ));
+        return Err(cleanup_unlock_with_guard(
+            client,
+            &old_index,
+            &mut guard,
+            annotate_leftover_index(err, &new_index),
+        )
+        .await);
+    }
+    let pre_swap_seq_nos = match client.get_primary_max_seq_nos(&old_index).await {
+        Ok(m) => m,
+        Err(err) => {
+            return Err(cleanup_unlock_with_guard(
+                client,
+                &old_index,
+                &mut guard,
+                annotate_leftover_index(err, &new_index),
+            )
+            .await);
+        }
+    };
+    if pre_swap_seq_nos != old_seq_nos {
+        let err = PipelineError::Validation(format!(
+            "pre-swap check failed: '{old_index}' shard max_seq_no changed (before={old_seq_nos:?}, now={pre_swap_seq_nos:?})"
+        ));
+        return Err(cleanup_unlock_with_guard(
+            client,
+            &old_index,
+            &mut guard,
+            annotate_leftover_index(err, &new_index),
+        )
+        .await);
+    }
+
+    // Step 8: disarm guard right BEFORE sending ONE atomic non-retried swap (ignore cancel from here).
+    guard.disarm();
+    let swap_res = client
+        .swap_alias_atomic(alias, &old_index, &new_index)
+        .await;
+
+    // Step 9: resolve uncertain/failed swap outcomes without unlocking unless definitively rejected.
+    if let Err(swap_err) = swap_res {
+        let recheck = client.resolve_alias(alias).await;
+        match recheck {
+            Ok(targets) if targets.as_slice() == [new_index.as_str()] => {
+                // Swap actually succeeded on cluster; proceed to step 10.
+            }
+            Ok(targets) if targets.as_slice() == [old_index.as_str()] => {
+                if let SwapAliasError::Definitive4xx { status, body } = swap_err {
+                    let base = annotate_leftover_index(
+                        PipelineError::upstream(status, &body),
+                        &new_index,
+                    );
+                    let mut tmp_guard = WriteBlockGuard::new(client.clone(), old_index.clone());
+                    return Err(cleanup_unlock_with_guard(client, &old_index, &mut tmp_guard, base).await);
+                }
+                let detail = match swap_err {
+                    SwapAliasError::Uncertain(e) => e.to_string(),
+                    SwapAliasError::Definitive4xx { status, body } => {
+                        format!("HTTP {status}: {body}")
+                    }
+                };
+                return Err(PipelineError::Validation(format!(
+                    "alias swap outcome uncertain ({detail}); alias still reports '{old_index}', leaving '{old_index}' LOCKED. Check with status and run unlock only after confirming swap state [new index '{new_index}' NOT auto-deleted]"
+                )));
+            }
+            Ok(targets) => {
+                return Err(PipelineError::Validation(format!(
+                    "alias swap outcome uncertain ({swap_err:?}); alias currently points to {targets:?}. Leaving '{old_index}' LOCKED; inspect with status and unlock [new index '{new_index}' NOT auto-deleted]"
+                )));
+            }
+            Err(check_err) => {
+                return Err(PipelineError::Validation(format!(
+                    "alias swap outcome uncertain ({swap_err:?}) and alias re-check failed ({check_err}). Leaving '{old_index}' LOCKED; inspect with status and unlock [new index '{new_index}' NOT auto-deleted]"
+                )));
+            }
+        }
+    }
+
+    let write_blocked_elapsed_ms = blocked_started.elapsed().as_millis();
+
+    // Step 10: leave old index LOCKED and verify old shard max_seq_no one last time.
+    let post_swap_seq_nos = client.get_primary_max_seq_nos(&old_index).await?;
+    if post_swap_seq_nos != old_seq_nos {
+        return Err(PipelineError::Validation(format!(
+            "CRITICAL: alias '{alias}' switched to '{new_index}', BUT old index '{old_index}' max_seq_no changed during swap (before={old_seq_nos:?}, after={post_swap_seq_nos:?}); writes may exist only in locked '{old_index}' — do NOT delete '{old_index}' before recovering them"
+        )));
+    }
+
+    Ok(RebuildAliasResult {
+        alias: alias.as_str().to_string(),
+        old_index: old_index.as_str().to_string(),
+        new_index: new_index.as_str().to_string(),
+        doc_count: new_count,
+        shards,
+        replicas,
+        total_elapsed_ms: total_started.elapsed().as_millis(),
+        write_blocked_elapsed_ms,
+        old_index_note: format!(
+            "old index '{old_index}' was left write-blocked and NOT auto-deleted; inspect via GET /{old_index}/_count and delete manually via DELETE /{old_index} after verification"
+        ),
     })
 }

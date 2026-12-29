@@ -428,7 +428,7 @@ impl RefreshRestoreGuard {
     }
 }
 
-async fn restore_refresh_interval_with_retry(
+pub(crate) async fn restore_refresh_interval_with_retry(
     client: &OpenSearchClient,
     index: &IndexName,
 ) -> Result<(), PipelineError> {
