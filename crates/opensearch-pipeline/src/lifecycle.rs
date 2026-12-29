@@ -61,6 +61,14 @@ pub struct DeleteAliasResult {
     pub refresh_elapsed_ms: u128,
 }
 
+/// Output returned by [`unlock_alias_write`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnlockAliasResult {
+    pub alias: String,
+    pub index: String,
+    pub unlocked: bool,
+}
+
 /// Read-only operational status returned by [`alias_status`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AliasStatus {
@@ -583,5 +591,47 @@ pub async fn alias_status(
         write_blocked: settings.write_blocked,
         write_blocks: settings.write_blocks,
         refresh_interval: settings.refresh_interval,
+    })
+}
+
+/// Clears `index.blocks.write` on the single index backing `alias` only when no `_reindex`
+/// or pending `index-aliases` tasks exist (refuses if either check fails).
+///
+/// Does not remove `read_only` or `read_only_allow_delete` blocks.
+pub async fn unlock_alias_write(
+    client: &OpenSearchClient,
+    alias: &IndexName,
+) -> Result<UnlockAliasResult, PipelineError> {
+    let index = require_single_alias_target(client, alias).await?;
+
+    let reindex_tasks = client.list_active_reindex_tasks().await.map_err(|err| {
+        PipelineError::Validation(format!(
+            "refusing unlock on '{index}': failed to inspect active _reindex tasks ({err})"
+        ))
+    })?;
+    if !reindex_tasks.is_empty() {
+        return Err(PipelineError::Validation(format!(
+            "refusing unlock on '{index}': {} active _reindex task(s) running ({:?})",
+            reindex_tasks.len(),
+            reindex_tasks
+        )));
+    }
+
+    let pending_aliases = client.has_pending_alias_tasks().await.map_err(|err| {
+        PipelineError::Validation(format!(
+            "refusing unlock on '{index}': failed to inspect pending cluster tasks ({err})"
+        ))
+    })?;
+    if pending_aliases {
+        return Err(PipelineError::Validation(format!(
+            "refusing unlock on '{index}': pending 'index-aliases' task detected in _cluster/pending_tasks"
+        )));
+    }
+
+    client.unlock_index_write(&index).await?;
+    Ok(UnlockAliasResult {
+        alias: alias.as_str().to_string(),
+        index: index.as_str().to_string(),
+        unlocked: true,
     })
 }

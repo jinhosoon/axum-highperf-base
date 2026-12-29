@@ -76,6 +76,13 @@ fn is_cluster_block_body(body: &str) -> bool {
     body.contains("cluster_block_exception")
 }
 
+/// Active `*reindex` task entry returned by `GET /_tasks?actions=*reindex&detailed=true`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReindexTaskInfo {
+    pub task_id: String,
+    pub description: String,
+}
+
 #[derive(Deserialize)]
 struct ShardsMeta {
     #[serde(default)]
@@ -182,6 +189,67 @@ impl OpenSearchClient {
             .send_json(Method::PUT, &format!("/{index}"), Some(&body))
             .await?;
         Ok(())
+    }
+
+    /// Clears `index.blocks.write` only (`PUT /{index}/_settings`).
+    ///
+    /// Intentionally leaves `read_only` and `read_only_allow_delete` untouched because those
+    /// are typically applied by cluster disk watermarks or operators for other reasons.
+    pub async fn unlock_index_write(&self, index: &IndexName) -> Result<(), PipelineError> {
+        let body = json!({ "index": { "blocks": { "write": false } } });
+        let _: serde_json::Value = self
+            .send_json(Method::PUT, &format!("/{index}/_settings"), Some(&body))
+            .await?;
+        Ok(())
+    }
+
+    /// Lists currently running `*reindex` tasks (`GET /_tasks?actions=*reindex&detailed=true`).
+    pub async fn list_active_reindex_tasks(&self) -> Result<Vec<ReindexTaskInfo>, PipelineError> {
+        let resp: serde_json::Value = self
+            .send_json(
+                Method::GET,
+                "/_tasks?actions=*reindex&detailed=true",
+                None::<&()>,
+            )
+            .await?;
+        let mut tasks = Vec::new();
+        if let Some(nodes) = resp.get("nodes").and_then(|v| v.as_object()) {
+            for node in nodes.values() {
+                if let Some(node_tasks) = node.get("tasks").and_then(|v| v.as_object()) {
+                    for (task_id, detail) in node_tasks {
+                        let description = detail
+                            .get("description")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        tasks.push(ReindexTaskInfo {
+                            task_id: task_id.clone(),
+                            description,
+                        });
+                    }
+                }
+            }
+        }
+        tasks.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+        Ok(tasks)
+    }
+
+    /// Checks whether any `index-aliases` task is queued in `GET /_cluster/pending_tasks`.
+    pub async fn has_pending_alias_tasks(&self) -> Result<bool, PipelineError> {
+        let resp: serde_json::Value = self
+            .send_json(Method::GET, "/_cluster/pending_tasks", None::<&()>)
+            .await?;
+        let Some(tasks) = resp.get("tasks").and_then(|v| v.as_array()) else {
+            return Err(PipelineError::upstream(
+                502,
+                "_cluster/pending_tasks response missing 'tasks' array",
+            ));
+        };
+        Ok(tasks.iter().any(|t| {
+            t.get("source")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.contains("index-aliases"))
+        }))
     }
 
     /// Updates `index.refresh_interval` (`PUT /{index}/_settings`).

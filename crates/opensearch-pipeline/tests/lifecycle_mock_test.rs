@@ -8,7 +8,7 @@ use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::routing::{get, head, post, put};
+use axum::routing::{get, head, post};
 use axum::{Json, Router};
 use opensearch_pipeline::bulk::ingest_jsonl_file;
 use opensearch_pipeline::cli::{run_from_args, CliCommand};
