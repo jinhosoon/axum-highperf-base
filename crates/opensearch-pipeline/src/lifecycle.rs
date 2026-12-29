@@ -245,9 +245,14 @@ pub async fn init_alias_from_file(
     drop(_probe);
 
     let new_index = generate_backing_index_name(alias)?;
-    client
+    if let Err(err) = client
         .create_scientific_index(&new_index, shards, replicas)
-        .await?;
+        .await
+    {
+        return Err(PipelineError::Validation(format!(
+            "index creation failed ({err}); new index '{new_index}' 생성됐을 수 있음 — inspect via GET /{new_index} before retrying or deleting"
+        )));
+    }
 
     let mut cfg = bulk_cfg.clone();
     cfg.verify_document_count = true;
@@ -298,7 +303,9 @@ pub async fn init_alias_from_file(
                     });
                 }
                 Ok(targets) if targets.is_empty() => {
-                    return Err(annotate_leftover_index(err, &new_index));
+                    return Err(PipelineError::Validation(format!(
+                        "init alias '{alias}' add result was uncertain ({err}); alias currently appears empty, but may apply later. 잠시 뒤 status로 확인 (new index '{new_index}')"
+                    )));
                 }
                 Ok(targets) => {
                     return Err(PipelineError::Validation(format!(
@@ -791,9 +798,14 @@ pub async fn rebuild_alias_with_poll(
 
     // Step 2: create new index copying shard/replica counts with refresh_interval = "-1".
     let new_index = generate_backing_index_name(alias)?;
-    client
+    if let Err(err) = client
         .create_scientific_index_with_refresh(&new_index, shards, replicas, "-1")
-        .await?;
+        .await
+    {
+        return Err(PipelineError::Validation(format!(
+            "index creation failed ({err}); new index '{new_index}' 생성됐을 수 있음 — inspect via GET /{new_index} before retrying or deleting"
+        )));
+    }
 
     // Step 3: arm WriteBlockGuard BEFORE sending _block/write so timeout/partial ack/drop unlocks.
     let mut guard = WriteBlockGuard::new(client.clone(), old_index.clone());
@@ -1102,7 +1114,14 @@ pub async fn rebuild_alias_with_poll(
     let write_blocked_elapsed_ms = blocked_started.elapsed().as_millis();
 
     // Step 10: leave old index LOCKED and verify old shard max_seq_no one last time.
-    let post_swap_seq_nos = client.get_primary_max_seq_nos(&old_index).await?;
+    let post_swap_seq_nos = match client.get_primary_max_seq_nos(&old_index).await {
+        Ok(m) => m,
+        Err(err) => {
+            return Err(PipelineError::Validation(format!(
+                "alias는 새 색인으로 교체됨, 마지막 확인만 실패 (alias '{alias}': old='{old_index}', new='{new_index}', error={err}); 옛 색인을 지우기 전에 확인하세요"
+            )));
+        }
+    };
     if post_swap_seq_nos != old_seq_nos {
         return Err(PipelineError::Validation(format!(
             "CRITICAL: alias '{alias}' switched to '{new_index}', BUT old index '{old_index}' max_seq_no changed during swap (before={old_seq_nos:?}, after={post_swap_seq_nos:?}); writes may exist only in locked '{old_index}' — do NOT delete '{old_index}' before recovering them"

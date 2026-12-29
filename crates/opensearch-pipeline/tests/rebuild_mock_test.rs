@@ -36,6 +36,7 @@ struct RebuildMockState {
     refresh_interval: String,
 
     fail_create_index: bool,
+    create_index_delay_ms: u64,
     block_shards_ack_false: bool,
     block_delay_ms: u64,
     unlock_calls: usize,
@@ -62,6 +63,8 @@ struct RebuildMockState {
     swap_applies_despite_error: bool,
     swap_delay_ms: u64,
     swap_started: Option<Arc<Notify>>,
+    fail_stats_after_swap: bool,
+    swapped: bool,
 
     add_alias_status: u16,
     add_alias_timeout_ms: u64,
@@ -182,6 +185,7 @@ async fn handle_post_aliases(
                 if let Some(after) = s.seq_nos_after_swap.clone() {
                     s.seq_nos = after;
                 }
+                s.swapped = true;
             }
             (status, applies_anyway, s.swap_delay_ms, s.swap_started.clone())
         };
@@ -262,15 +266,25 @@ async fn handle_put_index(
     State(state): State<Arc<Mutex<RebuildMockState>>>,
     Path(index): Path<String>,
 ) -> impl IntoResponse {
-    let mut s = state.lock().await;
-    if s.fail_create_index {
+    let (fail, delay_ms) = {
+        let mut s = state.lock().await;
+        if s.fail_create_index {
+            (true, 0)
+        } else {
+            s.indices.insert(index, 0);
+            (false, s.create_index_delay_ms)
+        }
+    };
+    if fail {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": "create_index_failed" })),
         )
             .into_response();
     }
-    s.indices.insert(index, 0);
+    if delay_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+    }
     (StatusCode::OK, Json(json!({ "acknowledged": true }))).into_response()
 }
 
@@ -357,6 +371,13 @@ async fn handle_stats(
     Query(_q): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
     let s = state.lock().await;
+    if s.fail_stats_after_swap && s.swapped {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "stats_failed_after_swap" })),
+        )
+            .into_response();
+    }
     let mut shards = serde_json::Map::new();
     for (&shard_id, &max_seq_no) in &s.seq_nos {
         shards.insert(
@@ -364,7 +385,11 @@ async fn handle_stats(
             json!([{ "routing": { "primary": true }, "seq_no": { "max_seq_no": max_seq_no } }]),
         );
     }
-    Json(json!({ "indices": { index: { "shards": Value::Object(shards) } } }))
+    (
+        StatusCode::OK,
+        Json(json!({ "indices": { index: { "shards": Value::Object(shards) } } })),
+    )
+        .into_response()
 }
 
 async fn handle_start_reindex(
@@ -996,6 +1021,97 @@ async fn commit1_security_403_init_guards_and_status_readonly_blocks() {
     let msg = err_uncertain.to_string();
     assert!(msg.contains("status"));
     assert!(!msg.contains("DELETE"));
+    h.abort();
+
+    let _ = std::fs::remove_file(&jsonl);
+}
+
+#[tokio::test]
+async fn create_index_timeout_uncertain_empty_alias_and_post_swap_stats_failure_messages() {
+    let alias = IndexName::try_new("papers").unwrap();
+    let jsonl = write_one_paper();
+
+    // 1a. init create_scientific_index timeout -> names new index & warns it may have been created
+    let s_init = Arc::new(Mutex::new(RebuildMockState::default()));
+    s_init.lock().await.create_index_delay_ms = 300;
+    let (addr, h) = spawn_rebuild_mock(s_init).await;
+    let (_tx, rx) = watch::channel(false);
+    let err_init_create = init_alias_from_file(
+        &make_client(addr, 100),
+        &alias,
+        &jsonl,
+        1,
+        0,
+        &BulkIngestConfig::default(),
+        rx,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err_init_create.contains("papers-"), "{err_init_create}");
+    assert!(err_init_create.contains("생성됐을 수 있음"), "{err_init_create}");
+    h.abort();
+
+    // 1b. rebuild create_scientific_index_with_refresh timeout -> names new index & warns it may have been created
+    let s_rb = Arc::new(Mutex::new(RebuildMockState::seeded(1)));
+    s_rb.lock().await.create_index_delay_ms = 300;
+    let (addr, h) = spawn_rebuild_mock(s_rb).await;
+    let (_tx, rx) = watch::channel(false);
+    let err_rb_create = rebuild_alias_with_poll(
+        &make_client(addr, 100),
+        &alias,
+        rx,
+        Duration::from_millis(10),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err_rb_create.contains("papers-"), "{err_rb_create}");
+    assert!(err_rb_create.contains("생성됐을 수 있음"), "{err_rb_create}");
+    h.abort();
+
+    // 2. init add_alias uncertain (503) and re-check returns empty -> no DELETE, advise status later
+    let s_empty = Arc::new(Mutex::new(RebuildMockState::default()));
+    s_empty.lock().await.add_alias_status = 503;
+    let (addr, h) = spawn_rebuild_mock(s_empty).await;
+    let (_tx, rx) = watch::channel(false);
+    let err_empty = init_alias_from_file(
+        &make_client(addr, 5000),
+        &alias,
+        &jsonl,
+        1,
+        0,
+        &BulkIngestConfig::default(),
+        rx,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err_empty.contains("잠시 뒤 status로 확인"), "{err_empty}");
+    assert!(!err_empty.contains("DELETE"), "{err_empty}");
+    h.abort();
+
+    // 3. rebuild swap succeeds, then final _stats fails -> states swap succeeded, names both indices, advises check before deleting old
+    let s_post = Arc::new(Mutex::new(RebuildMockState::seeded(1)));
+    s_post.lock().await.fail_stats_after_swap = true;
+    let (addr, h) = spawn_rebuild_mock(s_post).await;
+    let (_tx, rx) = watch::channel(false);
+    let err_post = rebuild_alias_with_poll(
+        &make_client(addr, 5000),
+        &alias,
+        rx,
+        Duration::from_millis(10),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err_post.contains("alias는 새 색인으로 교체됨, 마지막 확인만 실패"),
+        "{err_post}"
+    );
+    assert!(err_post.contains("papers-old"), "{err_post}");
+    assert!(err_post.contains("new='papers-"), "{err_post}");
+    assert!(err_post.contains("옛 색인을 지우기 전에 확인"), "{err_post}");
     h.abort();
 
     let _ = std::fs::remove_file(&jsonl);
