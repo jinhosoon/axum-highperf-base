@@ -5,7 +5,8 @@ use opensearch_pipeline::client::{documents_to_bulk_entries, OpenSearchClient};
 use opensearch_pipeline::config::{BulkIngestConfig, IndexName, OpenSearchConfig};
 use opensearch_pipeline::error::PipelineError;
 use opensearch_pipeline::lifecycle::{
-    alias_status, delete_ids_from_alias, init_alias_from_file, upsert_jsonl_to_alias,
+    alias_status, delete_ids_from_alias, init_alias_from_file, rebuild_alias,
+    upsert_jsonl_to_alias,
 };
 use opensearch_pipeline::model::PaperDocument;
 use opensearch_pipeline::query::{MultiMatchType, ScientificSearchRequest};
@@ -381,5 +382,216 @@ async fn live_alias_lifecycle_init_upsert_delete_and_status() {
             std::panic::resume_unwind(join_err.into_panic());
         }
         panic!("live alias lifecycle test task failed: {join_err}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a running local OpenSearch 3.10.1 instance (deploy/opensearch-local/compose.yaml)"]
+async fn live_concurrent_two_inits_only_one_succeeds() {
+    let cfg = OpenSearchConfig::from_env().expect("valid OpenSearchConfig from env");
+    let client = OpenSearchClient::new(cfg).expect("create OpenSearchClient");
+    let prefix = format!("papers-race-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+    let alias = IndexName::try_new(&prefix).expect("valid ephemeral alias");
+
+    let idx_a = IndexName::try_new(format!("{prefix}-a")).unwrap();
+    let idx_b = IndexName::try_new(format!("{prefix}-b")).unwrap();
+    client.create_scientific_index(&idx_a, 1, 0).await.unwrap();
+    client.create_scientific_index(&idx_b, 1, 0).await.unwrap();
+
+    let c1 = client.clone();
+    let a1 = alias.clone();
+    let ia = idx_a.clone();
+    let c2 = client.clone();
+    let a2 = alias.clone();
+    let ib = idx_b.clone();
+
+    let (r1, r2) = tokio::join!(
+        tokio::spawn(async move { c1.add_alias(&a1, &ia).await }),
+        tokio::spawn(async move { c2.add_alias(&a2, &ib).await }),
+    );
+    let res1 = r1.unwrap();
+    let res2 = r2.unwrap();
+    let winners = usize::from(res1.is_ok()) + usize::from(res2.is_ok());
+
+    let resolved = client.resolve_alias(&alias).await.unwrap_or_default();
+    let _ = client.delete_index(&idx_a).await;
+    let _ = client.delete_index(&idx_b).await;
+
+    assert_eq!(winners, 1, "expected exactly 1 winner: r1={res1:?}, r2={res2:?}");
+    assert_eq!(resolved.len(), 1, "alias must point to exactly 1 index: {resolved:?}");
+}
+
+#[tokio::test]
+#[ignore = "requires a running local OpenSearch 3.10.1 instance (deploy/opensearch-local/compose.yaml)"]
+async fn live_rebuild_preserves_adds_deletes_and_handles_three_shards() {
+    let cfg = OpenSearchConfig::from_env().expect("valid OpenSearchConfig from env");
+    let client = OpenSearchClient::new(cfg).expect("create OpenSearchClient");
+    let alias = IndexName::try_new(format!(
+        "papers-rb-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ))
+    .unwrap();
+
+    let init_path = std::env::temp_dir().join(format!("live_rb_init_{}.jsonl", uuid::Uuid::new_v4().simple()));
+    let upsert_path = std::env::temp_dir().join(format!("live_rb_up_{}.jsonl", uuid::Uuid::new_v4().simple()));
+    let del_path = std::env::temp_dir().join(format!("live_rb_del_{}.txt", uuid::Uuid::new_v4().simple()));
+    let after_path = std::env::temp_dir().join(format!("live_rb_after_{}.jsonl", uuid::Uuid::new_v4().simple()));
+
+    std::fs::write(
+        &init_path,
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "arxiv_id": "0704.0001",
+                "categories": ["hep-ph"],
+                "title": REAL_ARXIV_PAPERS[0].0,
+                "content": REAL_ARXIV_PAPERS[0].1
+            }),
+            serde_json::json!({
+                "arxiv_id": "0704.0002",
+                "categories": ["math.CO"],
+                "title": REAL_ARXIV_PAPERS[1].0,
+                "content": REAL_ARXIV_PAPERS[1].1
+            })
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &upsert_path,
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "arxiv_id": "0704.0007",
+                "categories": ["quant-ph"],
+                "title": REAL_ARXIV_PAPERS[2].0,
+                "content": REAL_ARXIV_PAPERS[2].1
+            })
+        ),
+    )
+    .unwrap();
+    std::fs::write(&del_path, "0704.0001\n").unwrap();
+    std::fs::write(
+        &after_path,
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "arxiv_id": "0704.0010",
+                "categories": ["math.CO"],
+                "title": REAL_ARXIV_PAPERS[3].0,
+                "content": REAL_ARXIV_PAPERS[3].1
+            })
+        ),
+    )
+    .unwrap();
+
+    let created_indices = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<IndexName>::new()));
+    let ci_task = created_indices.clone();
+    let client_task = client.clone();
+    let alias_task = alias.clone();
+    let init_t = init_path.clone();
+    let up_t = upsert_path.clone();
+    let del_t = del_path.clone();
+    let after_t = after_path.clone();
+
+    let join_res = tokio::spawn(async move {
+        // Use 3 shards with 2 initial docs so at least 1 primary shard starts at max_seq_no == -1
+        let (_tx, rx) = watch::channel(false);
+        let init = init_alias_from_file(
+            &client_task,
+            &alias_task,
+            &init_t,
+            3,
+            0,
+            &BulkIngestConfig::default(),
+            rx,
+        )
+        .await
+        .expect("init 3-shard alias");
+        let old_idx = IndexName::try_new(&init.index).unwrap();
+        ci_task.lock().await.push(old_idx.clone());
+
+        let seqs_before = client_task.get_primary_max_seq_nos(&old_idx).await.unwrap();
+        assert_eq!(seqs_before.len(), 3);
+
+        let (_tx, rx) = watch::channel(false);
+        upsert_jsonl_to_alias(&client_task, &alias_task, &up_t, &BulkIngestConfig::default(), rx)
+            .await
+            .unwrap();
+        let (_tx, rx) = watch::channel(false);
+        delete_ids_from_alias(&client_task, &alias_task, &del_t, &BulkIngestConfig::default(), rx)
+            .await
+            .unwrap();
+
+        let (_tx, rx) = watch::channel(false);
+        let rb = rebuild_alias(&client_task, &alias_task, rx)
+            .await
+            .expect("rebuild 3-shard alias succeeds");
+        let new_idx = IndexName::try_new(&rb.new_index).unwrap();
+        ci_task.lock().await.push(new_idx.clone());
+        assert_eq!(rb.shards, 3);
+        assert_eq!(rb.doc_count, 2);
+
+        // Old index stays write-blocked after swap
+        let old_settings = client_task.get_index_settings_summary(&old_idx).await.unwrap();
+        assert!(old_settings.write_block_active);
+        let (_tx, rx) = watch::channel(false);
+        let blocked_write = upsert_jsonl_to_alias(
+            &client_task,
+            &old_idx,
+            &after_t,
+            &BulkIngestConfig::default(),
+            rx,
+        )
+        .await;
+        assert!(blocked_write.is_err());
+
+        // Search reflects preserved add + permanent delete
+        let hits = client_task
+            .search_bm25(
+                &alias_task,
+                &ScientificSearchRequest::try_new(
+                    "quantum",
+                    Some(10),
+                    vec![],
+                    MultiMatchType::MostFields,
+                    false,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let hit_ids: Vec<&str> = hits.hits.iter().map(|h| h.arxiv_id.as_str()).collect();
+        assert!(hit_ids.contains(&"0704.0007"), "added doc missing: {hit_ids:?}");
+        assert!(!hit_ids.contains(&"0704.0001"), "deleted doc reappeared: {hit_ids:?}");
+
+        // Writes succeed through swapped alias
+        let (_tx, rx) = watch::channel(false);
+        let after_up = upsert_jsonl_to_alias(
+            &client_task,
+            &alias_task,
+            &after_t,
+            &BulkIngestConfig::default(),
+            rx,
+        )
+        .await
+        .expect("write succeeds after swap");
+        assert_eq!(after_up.created_docs, 1);
+        assert_eq!(alias_status(&client_task, &alias_task).await.unwrap().doc_count, 3);
+    })
+    .await;
+
+    let _ = std::fs::remove_file(&init_path);
+    let _ = std::fs::remove_file(&upsert_path);
+    let _ = std::fs::remove_file(&del_path);
+    let _ = std::fs::remove_file(&after_path);
+    for idx in created_indices.lock().await.drain(..) {
+        let _ = client.delete_index(&idx).await;
+    }
+
+    if let Err(join_err) = join_res {
+        if join_err.is_panic() {
+            std::panic::resume_unwind(join_err.into_panic());
+        }
+        panic!("live rebuild test task failed: {join_err}");
     }
 }
