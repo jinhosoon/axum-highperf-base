@@ -11,6 +11,10 @@ use crate::config::{
     BulkIngestConfig, IndexName, OpenSearchConfig, MAX_BULK_RETRIES, MAX_IN_FLIGHT_BATCHES_LIMIT,
 };
 use crate::error::PipelineError;
+use crate::lifecycle::{
+    alias_status, delete_ids_from_alias, ensure_not_aliased_index, init_alias_from_file,
+    upsert_jsonl_to_alias, DEFAULT_ALIAS_NAME,
+};
 use crate::model::MAX_SEARCH_LIMIT;
 use crate::query::{build_scientific_search_body, MultiMatchType, ScientificSearchRequest};
 
@@ -18,6 +22,26 @@ use crate::query::{build_scientific_search_body, MultiMatchType, ScientificSearc
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CliCommand {
     Help,
+    Init {
+        alias: IndexName,
+        file: PathBuf,
+        shards: u32,
+        replicas: u32,
+        bulk_cfg: BulkIngestConfig,
+    },
+    Upsert {
+        alias: IndexName,
+        file: PathBuf,
+        bulk_cfg: BulkIngestConfig,
+    },
+    Delete {
+        alias: IndexName,
+        ids_file: PathBuf,
+        bulk_cfg: BulkIngestConfig,
+    },
+    Status {
+        alias: IndexName,
+    },
     CreateIndex {
         index: IndexName,
         shards: u32,
@@ -60,9 +84,16 @@ const HELP_TEXT: &str = "\
 Usage: opensearch-pipeline <COMMAND> [OPTIONS]
 
 Commands:
+  init            --file <jsonl> [--alias papers] [--shards 1..64] [--replicas 0..16] [--batch-docs 1..20000] [--max-batch-mb 1..5] [--concurrency 1..8] [--max-retries 0..5]
+  upsert          --file <jsonl> [--alias papers] [--batch-docs 1..20000] [--max-batch-mb 1..5] [--concurrency 1..8] [--max-retries 0..5]
+                    (주의: 예전에 삭제한 ID도 파일에 있으면 다시 생성됨. 중단되면 일부만 반영되며 같은 파일로 다시 실행 가능)
+  delete          --ids-file <path> [--alias papers] [--batch-docs 1..20000] [--max-batch-mb 1..5] [--concurrency 1..8] [--max-retries 0..5]
+                    (주의: 응답을 못 받아 재시도하면 이미 지운 ID가 not_found로 집계될 수 있음)
+  status          [--alias papers]
   create-index    --index <name> [--shards 1..64] [--replicas 0..16]
   analyze         --index <name> --text <text> [--analyzer scientific_paper_analyzer]
   ingest          --index <name> --file <jsonl> [--batch-docs 1..20000] [--max-batch-mb 1..5] [--concurrency 1..8] [--max-retries 0..5] [--no-count-check]
+                    (실험용: alias이거나 alias가 붙은 운영 색인은 거부됨)
   search          --index <name> --query <q> [--limit 1..100] [--category <cat>]... [--mode most|best|cross]
   explain         --index <name> --id <arxiv_id> --query <q> [--mode most|best|cross]
   print-query-dsl --query <q> [--limit 1..100] [--category <cat>]... [--mode most|best|cross]
@@ -86,6 +117,10 @@ impl CliCommand {
 
         let rest: Vec<String> = iter.collect();
         match sub.as_str() {
+            "init" => parse_init(&rest),
+            "upsert" => parse_upsert(&rest),
+            "delete" => parse_delete(&rest),
+            "status" => parse_status(&rest),
             "create-index" => parse_create_index(&rest),
             "analyze" => parse_analyze(&rest),
             "ingest" => parse_ingest(&rest),
@@ -99,15 +134,10 @@ impl CliCommand {
     }
 }
 
-/// Executes a CLI invocation using the supplied [`OpenSearchConfig`] and returns JSON/text stdout.
-pub async fn run_from_args<I, S>(args: I, cfg: OpenSearchConfig) -> Result<String, PipelineError>
-where
-    I: IntoIterator<Item = S>,
-    S: Into<String>,
-{
-    let cmd = CliCommand::parse(args)?;
+/// Executes offline subcommands (`Help`, `PrintQueryDsl`) without requiring OpenSearch env config.
+pub fn run_offline_command(cmd: &CliCommand) -> Result<Option<String>, PipelineError> {
     match cmd {
-        CliCommand::Help => Ok(HELP_TEXT.to_string()),
+        CliCommand::Help => Ok(Some(HELP_TEXT.to_string())),
         CliCommand::PrintQueryDsl {
             query,
             limit,
@@ -116,14 +146,81 @@ where
             track_total_hits,
         } => {
             let req = ScientificSearchRequest::try_new(
-                query,
-                limit,
-                categories,
-                match_type,
-                track_total_hits,
+                query.clone(),
+                *limit,
+                categories.clone(),
+                *match_type,
+                *track_total_hits,
             )?;
             let dsl = build_scientific_search_body(&req);
-            Ok(serde_json::to_string(&dsl)?)
+            Ok(Some(serde_json::to_string(&dsl)?))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Executes a CLI invocation using the supplied [`OpenSearchConfig`] and returns JSON/text stdout.
+pub async fn run_from_args<I, S>(args: I, cfg: OpenSearchConfig) -> Result<String, PipelineError>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let cmd = CliCommand::parse(args)?;
+    run_command(cmd, cfg).await
+}
+
+/// Executes a pre-parsed [`CliCommand`] using the supplied [`OpenSearchConfig`].
+pub async fn run_command(cmd: CliCommand, cfg: OpenSearchConfig) -> Result<String, PipelineError> {
+    if let Some(offline_out) = run_offline_command(&cmd)? {
+        return Ok(offline_out);
+    }
+
+    match cmd {
+        CliCommand::Help | CliCommand::PrintQueryDsl { .. } => unreachable!("handled above"),
+        CliCommand::Init {
+            alias,
+            file,
+            shards,
+            replicas,
+            bulk_cfg,
+        } => {
+            let client = OpenSearchClient::new(cfg)?;
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            let signal_handle = spawn_termination_signal_watcher(cancel_tx);
+            let res =
+                init_alias_from_file(&client, &alias, file, shards, replicas, &bulk_cfg, cancel_rx)
+                    .await;
+            signal_handle.abort();
+            Ok(serde_json::to_string_pretty(&res?)?)
+        }
+        CliCommand::Upsert {
+            alias,
+            file,
+            bulk_cfg,
+        } => {
+            let client = OpenSearchClient::new(cfg)?;
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            let signal_handle = spawn_termination_signal_watcher(cancel_tx);
+            let res = upsert_jsonl_to_alias(&client, &alias, file, &bulk_cfg, cancel_rx).await;
+            signal_handle.abort();
+            Ok(serde_json::to_string_pretty(&res?)?)
+        }
+        CliCommand::Delete {
+            alias,
+            ids_file,
+            bulk_cfg,
+        } => {
+            let client = OpenSearchClient::new(cfg)?;
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            let signal_handle = spawn_termination_signal_watcher(cancel_tx);
+            let res = delete_ids_from_alias(&client, &alias, ids_file, &bulk_cfg, cancel_rx).await;
+            signal_handle.abort();
+            Ok(serde_json::to_string_pretty(&res?)?)
+        }
+        CliCommand::Status { alias } => {
+            let client = OpenSearchClient::new(cfg)?;
+            let status = alias_status(&client, &alias).await?;
+            Ok(serde_json::to_string_pretty(&status)?)
         }
         CliCommand::CreateIndex {
             index,
@@ -156,6 +253,7 @@ where
             bulk_cfg,
         } => {
             let client = OpenSearchClient::new(cfg)?;
+            ensure_not_aliased_index(&client, &index).await?;
             let (cancel_tx, cancel_rx) = watch::channel(false);
             let signal_handle = spawn_termination_signal_watcher(cancel_tx);
             let res = ingest_jsonl_file_with_cancel(&client, &index, file, &bulk_cfg, cancel_rx)
@@ -263,6 +361,163 @@ fn parse_usize_range(
         )));
     }
     Ok(val)
+}
+
+fn parse_bulk_flag(
+    args: &[String],
+    i: &mut usize,
+    bulk_cfg: &mut BulkIngestConfig,
+) -> Result<bool, PipelineError> {
+    match args[*i].as_str() {
+        "--batch-docs" => {
+            bulk_cfg.batch_docs = parse_usize_range(args, i, "--batch-docs", 1, 20_000)?;
+            Ok(true)
+        }
+        "--max-batch-mb" => {
+            let mb = parse_usize_range(args, i, "--max-batch-mb", 1, 5)?;
+            bulk_cfg.max_batch_bytes = mb.saturating_mul(1024 * 1024);
+            Ok(true)
+        }
+        "--concurrency" => {
+            bulk_cfg.max_in_flight_batches =
+                parse_usize_range(args, i, "--concurrency", 1, MAX_IN_FLIGHT_BATCHES_LIMIT)?;
+            Ok(true)
+        }
+        "--max-retries" => {
+            bulk_cfg.max_retries = parse_u32_range(args, i, "--max-retries", 0, MAX_BULK_RETRIES)?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn parse_init(args: &[String]) -> Result<CliCommand, PipelineError> {
+    let mut alias = IndexName::try_new(DEFAULT_ALIAS_NAME)?;
+    let mut file: Option<PathBuf> = None;
+    let mut shards = 1u32;
+    let mut replicas = 0u32;
+    let mut bulk_cfg = BulkIngestConfig::default();
+    let mut i = 0usize;
+
+    while i < args.len() {
+        if parse_bulk_flag(args, &mut i, &mut bulk_cfg)? {
+            i += 1;
+            continue;
+        }
+        match args[i].as_str() {
+            "--alias" => alias = IndexName::try_new(next_value(args, &mut i, "--alias")?)?,
+            "--file" => file = Some(PathBuf::from(next_value(args, &mut i, "--file")?)),
+            "--shards" => shards = parse_u32_range(args, &mut i, "--shards", 1, 64)?,
+            "--replicas" => replicas = parse_u32_range(args, &mut i, "--replicas", 0, 16)?,
+            other => {
+                return Err(PipelineError::Validation(format!(
+                    "unexpected flag '{other}' for init"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    bulk_cfg.validate()?;
+    Ok(CliCommand::Init {
+        alias,
+        file: file.ok_or_else(|| PipelineError::Validation("--file is required".into()))?,
+        shards,
+        replicas,
+        bulk_cfg,
+    })
+}
+
+fn parse_upsert(args: &[String]) -> Result<CliCommand, PipelineError> {
+    let mut alias = IndexName::try_new(DEFAULT_ALIAS_NAME)?;
+    let mut file: Option<PathBuf> = None;
+    let mut bulk_cfg = BulkIngestConfig {
+        disable_refresh_during_ingest: false,
+        verify_document_count: false,
+        ..Default::default()
+    };
+    let mut i = 0usize;
+
+    while i < args.len() {
+        if parse_bulk_flag(args, &mut i, &mut bulk_cfg)? {
+            i += 1;
+            continue;
+        }
+        match args[i].as_str() {
+            "--alias" => alias = IndexName::try_new(next_value(args, &mut i, "--alias")?)?,
+            "--file" => file = Some(PathBuf::from(next_value(args, &mut i, "--file")?)),
+            other => {
+                return Err(PipelineError::Validation(format!(
+                    "unexpected flag '{other}' for upsert"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    bulk_cfg.validate()?;
+    Ok(CliCommand::Upsert {
+        alias,
+        file: file.ok_or_else(|| PipelineError::Validation("--file is required".into()))?,
+        bulk_cfg,
+    })
+}
+
+fn parse_delete(args: &[String]) -> Result<CliCommand, PipelineError> {
+    let mut alias = IndexName::try_new(DEFAULT_ALIAS_NAME)?;
+    let mut ids_file: Option<PathBuf> = None;
+    let mut bulk_cfg = BulkIngestConfig {
+        disable_refresh_during_ingest: false,
+        verify_document_count: false,
+        ..Default::default()
+    };
+    let mut i = 0usize;
+
+    while i < args.len() {
+        if parse_bulk_flag(args, &mut i, &mut bulk_cfg)? {
+            i += 1;
+            continue;
+        }
+        match args[i].as_str() {
+            "--alias" => alias = IndexName::try_new(next_value(args, &mut i, "--alias")?)?,
+            "--ids-file" => {
+                ids_file = Some(PathBuf::from(next_value(args, &mut i, "--ids-file")?))
+            }
+            other => {
+                return Err(PipelineError::Validation(format!(
+                    "unexpected flag '{other}' for delete"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    bulk_cfg.validate()?;
+    Ok(CliCommand::Delete {
+        alias,
+        ids_file: ids_file
+            .ok_or_else(|| PipelineError::Validation("--ids-file is required".into()))?,
+        bulk_cfg,
+    })
+}
+
+fn parse_status(args: &[String]) -> Result<CliCommand, PipelineError> {
+    let mut alias = IndexName::try_new(DEFAULT_ALIAS_NAME)?;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--alias" => alias = IndexName::try_new(next_value(args, &mut i, "--alias")?)?,
+            other => {
+                return Err(PipelineError::Validation(format!(
+                    "unexpected flag '{other}' for status"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    Ok(CliCommand::Status { alias })
 }
 
 fn parse_create_index(args: &[String]) -> Result<CliCommand, PipelineError> {

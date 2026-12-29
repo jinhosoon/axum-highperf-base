@@ -1,6 +1,6 @@
 use std::process::ExitCode;
 
-use opensearch_pipeline::cli::run_from_args;
+use opensearch_pipeline::cli::{run_command, run_offline_command, CliCommand};
 use opensearch_pipeline::config::OpenSearchConfig;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
@@ -14,6 +14,26 @@ async fn main() -> ExitCode {
         .with(tracing_subscriber::fmt::layer())
         .init();
 
+    let cmd = match CliCommand::parse(std::env::args()) {
+        Ok(cmd) => cmd,
+        Err(err) => {
+            eprintln!("Error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match run_offline_command(&cmd) {
+        Ok(Some(output)) => {
+            println!("{output}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(None) => {}
+        Err(err) => {
+            eprintln!("Error: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
+
     let cfg = match OpenSearchConfig::from_env() {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -22,7 +42,7 @@ async fn main() -> ExitCode {
         }
     };
 
-    match run_from_args(std::env::args(), cfg).await {
+    match run_command(cmd, cfg).await {
         Ok(output) => {
             println!("{output}");
             ExitCode::SUCCESS
