@@ -186,11 +186,22 @@ API_KEY=<YOUR_SECRET> MAX_IN_MEMORY_ITEMS=250000 INITIAL_CORPUS_JSONL=local-labs
 
 # 로컬 OpenSearch 3.10.1 실행 (개발 전용, http://127.0.0.1:9200, 보안 플러그인 비활성)
 docker compose -f deploy/opensearch-local/compose.yaml up -d --wait
+OPENSEARCH_ALLOW_INSECURE=1 OPENSEARCH_URL=http://127.0.0.1:9200 cargo run --release -p opensearch-pipeline -- init --file local-labs/datasets/arxiv-200k.jsonl --alias papers --shards 1 --replicas 0
+OPENSEARCH_ALLOW_INSECURE=1 OPENSEARCH_URL=http://127.0.0.1:9200 cargo run --release -p opensearch-pipeline -- upsert --file delta.jsonl --alias papers
+OPENSEARCH_ALLOW_INSECURE=1 OPENSEARCH_URL=http://127.0.0.1:9200 cargo run --release -p opensearch-pipeline -- delete --ids-file delete-ids.txt --alias papers
+OPENSEARCH_ALLOW_INSECURE=1 OPENSEARCH_URL=http://127.0.0.1:9200 cargo run --release -p opensearch-pipeline -- status --alias papers
+# 실험용(단독 색인 전용): alias이거나 alias가 붙은 운영 색인은 ingest에서 거부됨
 OPENSEARCH_ALLOW_INSECURE=1 OPENSEARCH_URL=http://127.0.0.1:9200 cargo run --release -p opensearch-pipeline -- create-index --index arxiv_v1 --shards 1 --replicas 0
 OPENSEARCH_ALLOW_INSECURE=1 OPENSEARCH_URL=http://127.0.0.1:9200 cargo run --release -p opensearch-pipeline -- ingest --index arxiv_v1 --file local-labs/datasets/arxiv-200k.jsonl
-OPENSEARCH_ALLOW_INSECURE=1 OPENSEARCH_URL=http://127.0.0.1:9200 cargo run --release -p opensearch-pipeline -- search --index arxiv_v1 --query "quark-antiquark energies" --limit 5
-OPENSEARCH_ALLOW_INSECURE=1 OPENSEARCH_URL=http://127.0.0.1:9200 cargo run --release -p opensearch-pipeline -- explain --index arxiv_v1 --id 0704.0001 --query "quark-antiquark energies"
+OPENSEARCH_ALLOW_INSECURE=1 OPENSEARCH_URL=http://127.0.0.1:9200 cargo run --release -p opensearch-pipeline -- search --index papers --query "quark-antiquark energies" --limit 5
+OPENSEARCH_ALLOW_INSECURE=1 OPENSEARCH_URL=http://127.0.0.1:9200 cargo run --release -p opensearch-pipeline -- explain --index papers --id 0704.0001 --query "quark-antiquark energies"
 ```
+
+> **OpenSearch alias 쓰기 명령 사용 시 주의 (알고 있는 한계)**:
+> - `init`을 동시에 두 번 실행하지 마세요(둘 다 alias를 추가해 쓰기가 거부되고 수동 정리가 필요할 수 있습니다).
+> - `upsert` 재시도가 같은 논문의 더 최신 쓰기를 덮을 수 있습니다(쓰기 API 도입 시 버전 확인과 함께 다룰 예정).
+> - 예전에 삭제한 ID도 `upsert` 파일에 포함되어 있으면 다시 생성됩니다.
+> - `ingest`는 실험용이며, 대상이 alias이거나 alias가 붙은 운영 색인이면 거부됩니다.
 
 ### Nix Flakes 재현 가능 빌드/개발 환경
 
@@ -366,9 +377,10 @@ curl http://localhost:8080/internal/probe
 - **[완료] Step 1-A — `crates/search-core` 독립 & 마이크로 벤치마크**: `SearchEngine`을 독립 순수 라이브러리 크레이트(`crates/search-core`)로 추출, `domain::constant_time_eq` 이동으로 `grpc-service → rust-api` 역의존 제거, `criterion` 벤치마크(`benches/bm25_bench.rs`) 및 CI `pull_request` / `clippy` / `cargo bench --no-run` 게이트 추가
 - **[완료] Step 1-B — 단일 프로세스 통합 & 과학 논문 분석기 & 200k 로더 (hardening 포함)**: 단일 프로세스 듀얼 포트(`GRPC_PORT` 설정 시 REST+gRPC 동일 `SearchEngine`·`LoadTracker` 공유, 양방향 조기 에러 전파, `SHUTDOWN_DRAIN_TIMEOUT_SECS` 기본 `15s` 상한, `localhost` 등 호스트명 바인딩), 기본 Fail-closed `WritePolicy`(루프백 예외 제거), gRPC `max_connection_age(300s)`/`max_connection_age_grace(30s)` 회수 · `64 KiB` 디코드 상한(`Code::OutOfRange`) · 스트림 본문 데드라인(`Code::DeadlineExceeded`) · 전역 연결/스트림 상한(`C=32`, `M=16`), 과학 논문 분석기(`TECH_TOKENS` 경계, 컴파일러 검증 `match` 영문 불용어 **73종**, 단일 `normalize_scientific_stem`, `U+212A` ASCII 폴딩), `arxiv-200k.jsonl` 스트리밍 로더(`take(128 KiB + 1)`, **`40,642 docs/s`**, `RSS 389.84 MB`), 워밍업 쓰기 게이트(`503 + Retry-After: 5` / `UNAVAILABLE`, 실패 시 `exit 1`), [deploy/arxiv-200k/deployment.yaml](deploy/arxiv-200k/deployment.yaml) 예제 + 코어 고정 7회 중앙값 실측(`server 0-3` / `loadgen 4-5`, `-r 0.00001`: `q=quantum` **`20,786 QPS`** / `p99 1.44 ms`, Keyset `94,316 QPS` / `p99 0.346 ms`, REST+gRPC 병행 `8,856 QPS` + `10,401 streams/s`, `MAX_CONCURRENCY=2` 공유 차단 `2,257,856`건 및 `rif=0` 복귀)
 - **[진행 중] Step 2 — `crates/opensearch-pipeline` (OpenSearch `3.10.1` 확정, 독립 설계)**:
-  - **엔진 비교·확정 및 어휘 파이프라인·스트리밍 `_bulk` 적재기** (**구현·실측 완료**, `feat/step2a-opensearch-lexical`): `ItemRepository`/`rust-api` 비의존 크레이트, 과학 논문 Custom Analyzer(`TECH_TOKENS`, `word_delimiter_graph`, 73종 불용어, `porter_stem`) 및 `dynamic: "strict"` 매핑, 스트리밍 `_bulk` 적재기(`128 KiB` 라인 캡, 항목별 `429` 재시도, `SIGINT`/`SIGTERM` `refresh_interval` 복구, `_count` 검증), BM25 Query DSL/`_explain`, OpenSearch `3.10.1` vs ES `9.5.9 Basic` vs `search-core` 20만 건 키워드 비교
+  - **엔진 비교·확정 및 어휘 파이프라인·스트리밍 `_bulk` 적재기** (**구현·실측 완료**, PR #21): `ItemRepository`/`rust-api` 비의존 크레이트, 과학 논문 Custom Analyzer(`TECH_TOKENS`, `word_delimiter_graph`, 73종 불용어, `porter_stem`) 및 `dynamic: "strict"` 매핑, 스트리밍 `_bulk` 적재기(`128 KiB` 라인 캡, 항목별 `429` 재시도, `SIGINT`/`SIGTERM` `refresh_interval` 복구, `_count` 검증), BM25 Query DSL/`_explain`, OpenSearch `3.10.1` vs ES `9.5.9 Basic` vs `search-core` 20만 건 키워드 비교
+  - **alias 기반 쓰기·상태 명령 (`init` · `upsert` · `delete` · `status`)** (**구현·검증 완료**, `feat/opensearch-alias-writes`): `require_alias=true`, `ingest` 운영 색인 거부, `_refresh`/`_count` `_shards.failed > 0` 오류 처리, 잠금 `403` 무재시도, `"1s"` 복구 3회 `await` 재시도, `watch::Sender` drop 거짓 취소 방지(`wait_for_cancel`), 실제 OpenSearch `3.10.1` 라이브 검증 완료
   - **예정**:
-    - alias 기반 색인 생애주기 명령(`init` · `upsert` · `delete` · `rebuild`) — 아직 미구현이며 쓰기 REST API 추가 전에 도입 예정
+    - alias 무중단 교체·잠금 해제 명령(`rebuild` · `unlock`) — 쓰기 REST API 추가 전에 도입 예정
     - 벡터 k-NN(`384`차원 `bge-small-en-v1.5`) 및 내장 Hybrid RRF 검색
     - 논문 추가·수정·삭제 쓰기 REST API (`crates/opensearch-api`)
     - Kubernetes StatefulSet·TLS·보안 플러그인 활성화 배포 (`deploy/opensearch-k8s/`)
