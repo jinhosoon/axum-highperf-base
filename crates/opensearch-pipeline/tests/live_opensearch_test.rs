@@ -531,19 +531,24 @@ async fn live_rebuild_preserves_adds_deletes_and_handles_three_shards() {
         assert_eq!(rb.shards, 3);
         assert_eq!(rb.doc_count, 2);
 
-        // Old index stays write-blocked after swap
+        // Old index stays write-blocked after swap (write directly to concrete index)
         let old_settings = client_task.get_index_settings_summary(&old_idx).await.unwrap();
         assert!(old_settings.write_block_active);
-        let (_tx, rx) = watch::channel(false);
-        let blocked_write = upsert_jsonl_to_alias(
-            &client_task,
-            &old_idx,
-            &after_t,
-            &BulkIngestConfig::default(),
-            rx,
+        let probe_doc = PaperDocument::try_new(
+            "0704.0010",
+            REAL_ARXIV_PAPERS[3].0,
+            REAL_ARXIV_PAPERS[3].1,
+            vec!["math.CO".to_string()],
         )
-        .await;
-        assert!(blocked_write.is_err());
+        .unwrap();
+        let probe_entries = documents_to_bulk_entries(&[probe_doc]).unwrap();
+        let blocked_write = client_task
+            .send_bulk_with_retry(&old_idx, probe_entries, 0, 10)
+            .await;
+        assert!(
+            matches!(blocked_write, Err(PipelineError::WriteBlocked { .. })),
+            "expected WriteBlocked on concrete old index, got {blocked_write:?}"
+        );
 
         // Search reflects preserved add + permanent delete
         let hits = client_task

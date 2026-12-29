@@ -484,6 +484,19 @@ impl OpenSearchClient {
                 None::<&()>,
             )
             .await?;
+        for field in ["node_failures", "task_failures"] {
+            if let Some(arr) = resp.get(field).and_then(|v| v.as_array()) {
+                if !arr.is_empty() {
+                    return Err(PipelineError::upstream(
+                        502,
+                        &format!(
+                            "_tasks response reported {} entry/entries in '{field}'",
+                            arr.len()
+                        ),
+                    ));
+                }
+            }
+        }
         let mut tasks = Vec::new();
         if let Some(nodes) = resp.get("nodes").and_then(|v| v.as_object()) {
             for node in nodes.values() {

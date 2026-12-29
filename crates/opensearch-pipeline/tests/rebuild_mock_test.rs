@@ -45,6 +45,8 @@ struct RebuildMockState {
     start_reindex_fails: bool,
     active_reindex_tasks: Vec<(String, String)>,
     tasks_endpoint_500: bool,
+    tasks_node_failures: bool,
+    tasks_task_failures: bool,
     pending_tasks_500: bool,
     pending_alias_task: bool,
     cancel_calls: Vec<String>,
@@ -419,6 +421,20 @@ async fn handle_list_tasks(
     let s = state.lock().await;
     if s.tasks_endpoint_500 {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "boom" }))).into_response();
+    }
+    if s.tasks_node_failures {
+        return (
+            StatusCode::OK,
+            Json(json!({ "nodes": {}, "node_failures": [{ "type": "failed_node_exception" }] })),
+        )
+            .into_response();
+    }
+    if s.tasks_task_failures {
+        return (
+            StatusCode::OK,
+            Json(json!({ "nodes": {}, "task_failures": [{ "type": "task_failure" }] })),
+        )
+            .into_response();
     }
     if s.active_reindex_tasks.is_empty() {
         return (StatusCode::OK, Json(json!({ "nodes": {} }))).into_response();
@@ -1115,4 +1131,63 @@ async fn create_index_timeout_uncertain_empty_alias_and_post_swap_stats_failure_
     h.abort();
 
     let _ = std::fs::remove_file(&jsonl);
+}
+
+#[tokio::test]
+async fn cancel_during_final_task_poll_aborts_before_swap_and_unlock_rejects_task_failures() {
+    let alias = IndexName::try_new("papers").unwrap();
+
+    // 1. Cancellation received during the final (completed=true) task poll -> no swap, alias unchanged, old unlocked
+    let s1 = Arc::new(Mutex::new(RebuildMockState::seeded(1)));
+    let poll_notify = Arc::new(Notify::new());
+    {
+        let mut s = s1.lock().await;
+        s.poll_complete_after = 1;
+        s.poll_delay_ms = 120;
+        s.poll_started = Some(poll_notify.clone());
+    }
+    let (addr, h) = spawn_rebuild_mock(s1.clone()).await;
+    let (tx, rx) = watch::channel(false);
+    tokio::spawn(async move {
+        poll_notify.notified().await;
+        let _ = tx.send(true);
+    });
+    let err = rebuild_alias_with_poll(
+        &make_client(addr, 5000),
+        &alias,
+        rx,
+        Duration::from_millis(10),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, PipelineError::Cancelled(_)), "got {err:?}");
+    {
+        let st = s1.lock().await;
+        assert_eq!(st.swap_calls, 0, "swap must not be sent after cancel");
+        assert_eq!(st.aliases["papers"], vec!["papers-old"]);
+        assert!(!st.write_blocked, "old index must be unlocked");
+    }
+    h.abort();
+
+    // 2. HTTP 200 _tasks with node_failures / task_failures -> unlock refused and lock kept
+    for is_node_failure in [true, false] {
+        let s2 = Arc::new(Mutex::new(RebuildMockState::seeded(1)));
+        {
+            let mut st = s2.lock().await;
+            st.write_blocked = true;
+            if is_node_failure {
+                st.tasks_node_failures = true;
+            } else {
+                st.tasks_task_failures = true;
+            }
+        }
+        let (addr, h) = spawn_rebuild_mock(s2.clone()).await;
+        let res = unlock_alias_write(&make_client(addr, 5000), &alias).await;
+        assert!(res.is_err(), "expected unlock error (node_failure={is_node_failure})");
+        assert!(
+            s2.lock().await.write_blocked,
+            "lock must remain intact (node_failure={is_node_failure})"
+        );
+        h.abort();
+    }
 }

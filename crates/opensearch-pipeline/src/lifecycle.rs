@@ -1066,7 +1066,17 @@ pub async fn rebuild_alias_with_poll(
         .await);
     }
 
-    // Step 8: disarm guard right BEFORE sending ONE atomic non-retried swap (ignore cancel from here).
+    // Step 8: re-check cancel right before disarming; once swap starts, ignore cancel through step 10.
+    if *cancel_rx.borrow() {
+        let err = PipelineError::Cancelled("rebuild cancelled before atomic alias swap".into());
+        return Err(cleanup_unlock_with_guard(
+            client,
+            &old_index,
+            &mut guard,
+            annotate_leftover_index(err, &new_index),
+        )
+        .await);
+    }
     guard.disarm();
     let swap_res = client
         .swap_alias_atomic(alias, &old_index, &new_index)
