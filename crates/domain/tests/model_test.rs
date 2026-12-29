@@ -7,9 +7,9 @@ use domain::{
     constant_time_eq,
     error::AppError,
     model::{
-        CreateItem, Item, ItemContent, ItemTitle, PageCursor, PageQuery, SearchQuery, UpdateItem,
-        DEFAULT_PAGE_LIMIT, DEFAULT_SEARCH_LIMIT, MAX_CONTENT_LEN, MAX_PAGE_LIMIT, MAX_QUERY_LEN,
-        MAX_SEARCH_LIMIT, MAX_TITLE_LEN,
+        CorpusItemInput, CreateItem, Item, ItemContent, ItemTitle, PageCursor, PageQuery,
+        SearchQuery, UpdateItem, DEFAULT_PAGE_LIMIT, DEFAULT_SEARCH_LIMIT, MAX_CONTENT_LEN,
+        MAX_PAGE_LIMIT, MAX_QUERY_LEN, MAX_SEARCH_LIMIT, MAX_TITLE_LEN,
     },
     WritePolicy,
 };
@@ -184,4 +184,75 @@ fn write_policy_fails_closed_and_prioritizes_api_key() {
     assert!(!require.is_authorized(None));
     assert!(!require.is_authorized(Some("wrong-key")));
     assert!(require.is_authorized(Some("top-secret")));
+}
+
+#[test]
+fn corpus_item_generates_deterministic_v5_id_and_arxiv_timestamp() {
+    let expected_id = Uuid::new_v5(
+        &Uuid::NAMESPACE_URL,
+        b"https://arxiv.org/abs/0704.0001",
+    );
+    let item_4digit = Item::try_new_from_corpus(CorpusItemInput {
+        arxiv_id: Some("0704.0001".to_string()),
+        title: "Diphoton Production".to_string(),
+        content: "Perturbative QCD abstract".to_string(),
+    })
+    .unwrap();
+    assert_eq!(item_4digit.id, expected_id);
+    assert_eq!(item_4digit.created_at.to_string(), "2007-04-01T00:00:00Z");
+
+    let item_5digit = Item::try_new_from_corpus(CorpusItemInput {
+        arxiv_id: Some("2305.12345".to_string()),
+        title: "Modern Paper".to_string(),
+        content: "Five digit sequence".to_string(),
+    })
+    .unwrap();
+    assert_eq!(
+        item_5digit.id,
+        Uuid::new_v5(&Uuid::NAMESPACE_URL, b"https://arxiv.org/abs/2305.12345")
+    );
+    assert_eq!(item_5digit.created_at.to_string(), "2023-05-01T00:00:00Z");
+
+    // Non-matching formats (legacy, invalid month, version suffix) keep v5 ID and fall back to UNIX_EPOCH
+    for weird in ["hep-th/9901001", "0713.0001", "0704.0001v2", "custom-id"] {
+        let item = Item::try_new_from_corpus(CorpusItemInput {
+            arxiv_id: Some(weird.to_string()),
+            title: "Weird ID".to_string(),
+            content: "Body".to_string(),
+        })
+        .unwrap();
+        assert_eq!(
+            item.id,
+            Uuid::new_v5(
+                &Uuid::NAMESPACE_URL,
+                format!("https://arxiv.org/abs/{weird}").as_bytes()
+            )
+        );
+        assert_eq!(item.created_at, Timestamp::UNIX_EPOCH, "arxiv_id={weird}");
+    }
+
+    // Missing/blank arxiv_id uses length-prefixed (title, content) v5 ID and UNIX_EPOCH
+    let a = Item::try_new_from_corpus(CorpusItemInput {
+        arxiv_id: None,
+        title: "ab".to_string(),
+        content: "c".to_string(),
+    })
+    .unwrap();
+    let b = Item::try_new_from_corpus(CorpusItemInput {
+        arxiv_id: Some("   ".to_string()),
+        title: "a".to_string(),
+        content: "bc".to_string(),
+    })
+    .unwrap();
+    assert_ne!(a.id, b.id, "length prefix must prevent boundary collisions");
+    assert_eq!(a.created_at, Timestamp::UNIX_EPOCH);
+    assert_eq!(b.created_at, Timestamp::UNIX_EPOCH);
+
+    let a_repeat = Item::try_new_from_corpus(CorpusItemInput {
+        arxiv_id: None,
+        title: "  ab  ".to_string(),
+        content: "c".to_string(),
+    })
+    .unwrap();
+    assert_eq!(a.id, a_repeat.id);
 }

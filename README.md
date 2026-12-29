@@ -31,6 +31,12 @@ CI/CD: Developer → GitHub → GitHub Actions (RustSec + cargo test --workspace
 > **관련 아카이브**: PostgreSQL 16 (`PgBouncer`) vs MySQL 8.4 InnoDB 10만 건 벤치마크 및 `sqlx` 어댑터 실험은 별도 저장소 [jinhosoon/rdb-benchmark-lab](https://github.com/jinhosoon/rdb-benchmark-lab)로 분리했습니다. 이 저장소는 외부 DB 의존성 없는 **독립 실행형 Rust 검색 엔진 코어**에 집중합니다.
 >
 > **단일 프로세스 듀얼 포트 & 코퍼스 워밍업 (Step 1-B)**: `rust-api` 실행 시 `GRPC_PORT=50051`을 함께 설정하면 단일 프로세스 안에서 REST(`:8080`)와 gRPC(`:50051`)가 **동일한 `SearchEngine` 인덱스와 단일 `LoadTracker` RIF 예산**을 공유합니다. 또한 `INITIAL_CORPUS_JSONL` 지정 시 백그라운드 스트리밍 적재가 끝날 때까지 `/health`는 `200`, `/ready`는 `503 warming_up`을 반환하고 **쓰기 요청만** 차단(REST `503 + Retry-After: 5`, gRPC `UNAVAILABLE`)하다가 적재 완료 즉시 `200 ready`로 전환됩니다. 적재 실패·패닉 또는 HTTP/gRPC 서버 조기 종료 시 양쪽 리스너를 모두 닫고 종료 코드 `1`로 종료합니다(Kubernetes에서는 `CrashLoopBackOff`로 즉시 드러남).
+>
+> **메모리 전용 저장 · 결정론적 코퍼스 ID 한계**:
+> - `search-core`는 **메모리 전용**입니다. API로 추가·수정한 내용과 삭제한 상태는 재시작하면 사라지며, 코퍼스 JSONL에서 삭제한 문서는 재기동 시 다시 적재됩니다.
+> - 쓰기를 받는 구성은 **Pod 1개로만** 운영해야 합니다. `k8s/` 데모는 최소 `2`개 Pod(HPA `2~10`)로 동작하므로 쓰기 결과가 Pod마다 달라집니다.
+> - 여러 Pod에서의 일관된 쓰기와 영구 저장은 **Step 2 예정**(OpenSearch 파이프라인 · 쓰기 REST API)입니다.
+> - 코퍼스 문서의 `id`는 `UUID v5`(동일 코퍼스 재적재 시 동일 ID), `created_at`은 **실제 제출 시각이 아니라 arXiv ID의 연월(`YYMM.NNNN`/`YYMM.NNNNN` → 해당 월 1일 00:00 UTC)**이며 미지정·비정규 ID는 `UNIX_EPOCH`입니다.
 
 ## 기술 스택
 
@@ -246,7 +252,7 @@ docker run -e API_KEY=<YOUR_SECRET> -p 8080:8080 rust-api
 | `rust-api` / `grpc-service` | `ALLOW_UNAUTHENTICATED_WRITES` | `false` | `API_KEY` 미설정 상태에서 `1`/`true` 명시 시에만 무인증 쓰기 허용 (`AllowAll` + 기동 `WARN` 로그) |
 | `rust-api` | `MAX_CONCURRENCY` | `1024` | REST + gRPC **공유** RIF 백프레셔 임계치 (`503` / `RESOURCE_EXHAUSTED`, `Semaphore::MAX_PERMITS` 상한 검증) |
 | `rust-api` | `MAX_IN_MEMORY_ITEMS` | `50000` | 검색 엔진 최대 저장 항목 수 (20만 건 적재 시 `250000` 등 지정; 기본 K8s `128Mi` 메모리 제한 초과) |
-| `rust-api` | `INITIAL_CORPUS_JSONL` | *(미설정 시 비활성화)* | 기동 시 백그라운드 스트리밍 적재할 JSONL(`{"title","content"}`) 경로 (`128 KiB` 라인 캡; 완료 전 쓰기 차단·실패 시 `exit 1`) |
+| `rust-api` | `INITIAL_CORPUS_JSONL` | *(미설정 시 비활성화)* | 기동 시 백그라운드 스트리밍 적재할 JSONL(`{"arxiv_id"?: "...","title","content"}`) 경로 (`128 KiB` 라인 캡; 결정론적 `UUID v5`, 중복 ID 거부, 완료 전 쓰기 차단·실패 시 `exit 1`) |
 | `rust-api` | `GRPC_HOST` / `GRPC_PORT` | `HOST` / *(미설정 시 비활성화)* | `GRPC_PORT`(예: `50051`) 설정 시 단일 프로세스 안에서 동일 인덱스·`LoadTracker`를 공유하는 gRPC 리스너 동시 기동 |
 | `rust-api` / `grpc-service` | `GRPC_MAX_CONNECTIONS` | `32` | gRPC 전역 최대 동시 TCP 연결 수 `C` (초과 시 OS `listen` backlog 대기) |
 | `rust-api` / `grpc-service` | `GRPC_MAX_CONCURRENT_STREAMS` | `16` | gRPC 연결당 최대 동시 HTTP/2 스트림 수 `M` |

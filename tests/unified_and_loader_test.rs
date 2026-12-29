@@ -1083,3 +1083,177 @@ async fn serve_unified_from_config_binds_localhost_hostname() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn load_corpus_without_arxiv_id_is_deterministic_across_reloads() {
+    let path = temp_jsonl_path("no_arxiv_id");
+    let mut out = String::new();
+    for (title, content) in REAL_ARXIV_PAPERS {
+        let line = json!({
+            "title": title,
+            "content": content,
+        });
+        out.push_str(&line.to_string());
+        out.push('\n');
+    }
+    std::fs::write(&path, out).unwrap();
+
+    let repo_a = ItemRepo::in_memory();
+    let repo_b = ItemRepo::in_memory();
+    let stats_a = load_corpus_jsonl(&repo_a, &path, 2).await.unwrap();
+    let stats_b = load_corpus_jsonl(&repo_b, &path, 4).await.unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    assert_eq!(stats_a.loaded_docs, 5);
+    assert_eq!(stats_b.loaded_docs, 5);
+
+    let page_a = repo_a
+        .find_page(rust_api::domain::model::PageQuery::try_new(Some(10), None).unwrap())
+        .await
+        .unwrap();
+    let page_b = repo_b
+        .find_page(rust_api::domain::model::PageQuery::try_new(Some(10), None).unwrap())
+        .await
+        .unwrap();
+    let ids_a: Vec<uuid::Uuid> = page_a.items.iter().map(|it| it.id).collect();
+    let ids_b: Vec<uuid::Uuid> = page_b.items.iter().map(|it| it.id).collect();
+    assert_eq!(ids_a, ids_b);
+    assert!(page_a
+        .items
+        .iter()
+        .all(|it| it.created_at == jiff::Timestamp::UNIX_EPOCH));
+}
+
+#[tokio::test]
+async fn load_corpus_reports_batch_line_range_and_id_on_duplicate() {
+    let path = temp_jsonl_path("dup_err");
+    let dup_id = "0704.0001";
+    let expected_uuid = uuid::Uuid::new_v5(
+        &uuid::Uuid::NAMESPACE_URL,
+        format!("https://arxiv.org/abs/{dup_id}").as_bytes(),
+    );
+    let mut out = String::new();
+    for (idx, (title, content)) in REAL_ARXIV_PAPERS[..2].iter().enumerate() {
+        let line = json!({
+            "arxiv_id": format!("0704.000{}", idx + 1),
+            "title": title,
+            "content": content,
+        });
+        out.push_str(&line.to_string());
+        out.push('\n');
+    }
+    let dup_line = json!({
+        "arxiv_id": dup_id,
+        "title": REAL_ARXIV_PAPERS[0].0,
+        "content": REAL_ARXIV_PAPERS[0].1,
+    });
+    out.push_str(&dup_line.to_string());
+    out.push('\n');
+    std::fs::write(&path, out).unwrap();
+
+    let repo = ItemRepo::in_memory();
+    let err = load_corpus_jsonl(&repo, &path, 2).await.unwrap_err();
+    let _ = std::fs::remove_file(&path);
+
+    let msg = err.to_string();
+    assert!(msg.contains("3..=3"), "expected line range 3..=3, got: {msg}");
+    assert!(
+        msg.contains(&expected_uuid.to_string()),
+        "expected duplicate UUID {expected_uuid}, got: {msg}"
+    );
+    assert_eq!(repo.len(), 2);
+    assert!(!repo.is_ready());
+}
+
+#[tokio::test]
+async fn corpus_load_then_api_create_and_delete_reflect_in_search() {
+    let path = temp_jsonl_path("crud_search");
+    write_real_arxiv_jsonl(&path);
+
+    let repo = ItemRepo::in_memory();
+    let stats = load_corpus_jsonl(&repo, &path, 2).await.unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(stats.loaded_docs, 5);
+
+    let cfg = AppConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        grpc_host: "127.0.0.1".to_string(),
+        grpc_port: None,
+        grpc_max_connections: 32,
+        grpc_max_concurrent_streams: 16,
+        initial_corpus_jsonl: None,
+        allowed_origins: vec![],
+        api_key: None,
+        allow_unauthenticated_writes: false,
+        max_concurrency: 64,
+        max_in_memory_items: 1_000,
+        request_timeout_secs: 5,
+        shutdown_drain_timeout: Duration::from_secs(15),
+    };
+    let app = create_router(repo, &cfg, WritePolicy::AllowAll);
+
+    // Pick a corpus doc matching "diphoton" to delete
+    let corpus_id = uuid::Uuid::new_v5(
+        &uuid::Uuid::NAMESPACE_URL,
+        b"https://arxiv.org/abs/0704.0001",
+    );
+    let del_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/items/{corpus_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_res.status(), StatusCode::NO_CONTENT);
+
+    // Add a new paper via REST API with unique searchable token
+    let create_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/items")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "title": REAL_ARXIV_PAPERS[0].0,
+                        "content": REAL_ARXIV_PAPERS[0].1
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+    let created_bytes = create_res.into_body().collect().await.unwrap().to_bytes();
+    let created_json: Value = serde_json::from_slice(&created_bytes).unwrap();
+    let new_id = created_json["id"].as_str().unwrap().to_string();
+
+    // Search for "diphoton": deleted corpus doc must be absent, new API doc must be present
+    let search_res = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/items/search?q=diphoton&limit=10")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(search_res.status(), StatusCode::OK);
+    let search_bytes = search_res.into_body().collect().await.unwrap().to_bytes();
+    let search_json: Value = serde_json::from_slice(&search_bytes).unwrap();
+    let hit_ids: Vec<&str> = search_json
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["item"]["id"].as_str().unwrap())
+        .collect();
+    assert!(!hit_ids.contains(&corpus_id.to_string().as_str()));
+    assert!(hit_ids.contains(&new_id.as_str()));
+}
