@@ -1,0 +1,25 @@
+[package]
+name = "opensearch-pipeline"
+version = "0.1.0"
+edition = "2021"
+description = "Independent OpenSearch scientific-paper lexical pipeline: custom analyzer, streaming _bulk ingestion, BM25 query DSL, and _explain"
+
+[dependencies]
+domain = { path = "../domain" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+axum = "0.8"
+criterion = { version = "0.5", features = ["async_tokio"] }
+test-support = { path = "../test-support" }
+uuid = { workspace = true }
+
+[[bench]]
+name = "pipeline_bench"
+harness = false

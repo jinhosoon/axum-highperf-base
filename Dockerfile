@@ -16,8 +16,9 @@ COPY crates/search-core/Cargo.toml ./crates/search-core/Cargo.toml
 COPY crates/grpc-service/Cargo.toml ./crates/grpc-service/Cargo.toml
 COPY crates/grpc-service/build.rs ./crates/grpc-service/build.rs
 COPY crates/grpc-service/proto ./crates/grpc-service/proto
+COPY crates/opensearch-pipeline/Cargo.toml ./crates/opensearch-pipeline/Cargo.toml
 COPY crates/test-support/Cargo.toml ./crates/test-support/Cargo.toml
-RUN mkdir -p src crates/domain/src crates/search-core/src crates/search-core/benches crates/grpc-service/src crates/test-support/src && \
+RUN mkdir -p src crates/domain/src crates/search-core/src crates/search-core/benches crates/grpc-service/src crates/opensearch-pipeline/src crates/opensearch-pipeline/benches crates/test-support/src && \
     echo "" > src/lib.rs && \
     echo "fn main() {}" > src/main.rs && \
     echo "" > crates/domain/src/lib.rs && \
@@ -25,6 +26,9 @@ RUN mkdir -p src crates/domain/src crates/search-core/src crates/search-core/ben
     echo "fn main() {}" > crates/search-core/benches/bm25_bench.rs && \
     echo "" > crates/grpc-service/src/lib.rs && \
     echo "fn main() {}" > crates/grpc-service/src/main.rs && \
+    echo "" > crates/opensearch-pipeline/src/lib.rs && \
+    echo "fn main() {}" > crates/opensearch-pipeline/src/main.rs && \
+    echo "fn main() {}" > crates/opensearch-pipeline/benches/pipeline_bench.rs && \
     echo "" > crates/test-support/src/lib.rs && \
     cargo build --release -p rust-api && \
     rm -rf src crates/domain/src crates/search-core/src crates/grpc-service/src

@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/domain", "crates/search-core", "crates/grpc-service", "crates/test-support"]
+members = [".", "crates/domain", "crates/search-core", "crates/grpc-service", "crates/opensearch-pipeline", "crates/test-support"]
 resolver = "2"
 
 [workspace.dependencies]

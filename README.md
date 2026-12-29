@@ -26,6 +26,7 @@ CI/CD: Developer → GitHub → GitHub Actions (RustSec + cargo test --workspace
 | `search-core` (`crates/search-core/`) | 웹(Axum)·gRPC·OpenSearch·DB 의존성 **0%** 순수 Rust 검색 엔진 코어 (`Arc<Item>` 64-Shard `RwLock`, 과학 논문 분석기, 밀집 `u32` Okapi BM25 Top-K, `BTreeSet` Keyset, 배치 색인, `criterion` 벤치) | Library Crate |
 | `rust-api` (`src/`) | **단일 프로세스 통합 서버** (REST + 선택적 `GRPC_PORT` gRPC 동일 `SearchEngine`·`LoadTracker` 공유, JSONL 스트리밍 로더 + `/ready` 워밍업 게이트, CAS RIF Backpressure) | HTTP/1.1 (`PORT=8080`) + HTTP/2 gRPC (`GRPC_PORT`) |
 | `grpc-service` (`crates/grpc-service/`) | `domain` + `search-core` 직접 의존 `tonic` 0.14 gRPC 어댑터 (`rust-api` 내장 통합 또는 단독 바이너리 실행 지원, `TCP_NODELAY`, 연결·스트림 상한, 스트림 본문 데드라인) | Library + Binary (`50051`) |
+| `opensearch-pipeline` (`crates/opensearch-pipeline/`) | `ItemRepository`·`rust-api`와 100% 독립된 OpenSearch 3.10.1 파이프라인 (Custom Analyzer·`strict` 매핑, 스트리밍 `_bulk` `128 KiB` 캡·항목별 `429` 재시도·`SIGINT`/`SIGTERM` `refresh_interval` 복구·`_count` 검증, BM25 Query DSL·`_explain`) | Library + CLI (`https` 기본 / `OPENSEARCH_ALLOW_INSECURE=1`) |
 
 > **관련 아카이브**: PostgreSQL 16 (`PgBouncer`) vs MySQL 8.4 InnoDB 10만 건 벤치마크 및 `sqlx` 어댑터 실험은 별도 저장소 [jinhosoon/rdb-benchmark-lab](https://github.com/jinhosoon/rdb-benchmark-lab)로 분리했습니다. 이 저장소는 외부 DB 의존성 없는 **독립 실행형 Rust 검색 엔진 코어**에 집중합니다.
 >
@@ -106,6 +107,51 @@ Arch Linux 환경에서 `release` 프로파일(`opt-level = 3`, `lto = true`, `c
 | `search_bm25_multi_term_quantum_graph_cubes` | **`1.08 µs`** |
 | `keyset_find_page` | **`401.66 ns`** |
 
+### 왜 Elasticsearch가 아니라 OpenSearch인가 & 200,000건 3-엔진 키워드 실측 비교 (`9b631a0`)
+
+#### 왜 Elasticsearch가 아니라 OpenSearch인가
+- **확정 엔진**: **OpenSearch `3.10.1`** (`opensearchproject/opensearch@sha256:e4376b22e50c281676aba06a35eefcb28c6481d956ac751c71f2a4551eb4a108`, Lucene `10.6.0`).
+- **핵심 결정 이유**: 추후 하이브리드 검색에 쓸 **내장 RRF(Reciprocal Rank Fusion)**가 OpenSearch에는 무료로 기본 포함되어 있는 반면, Elasticsearch `9.5.9`에서는 Enterprise 라이선스가 필요합니다(체험판 미사용 원칙).
+- **키워드 검색 & 적재 해석**: 20만 건 `arxiv-200k.jsonl` 7회 중앙값에서 OpenSearch `3.10.1`이 Elasticsearch `9.5.9` (무료 Basic) 대비 QPS가 `6~14%` 높고 `p99`가 `3~10%` 짧았으나 실행 간 편차 범위이므로 엔진 선택 근거로 사용하지 않았습니다. 또한 적재 시간(`38,271 ms` vs `74,425 ms`)은 **1회 측정** 결과이며 적재 직후 세그먼트 수가 OpenSearch `2개`, Elasticsearch `6개`로 달랐으므로 우열을 단정하지 않습니다.
+- **미측정 범위 및 재검토 조건**: Elasticsearch의 벡터 검색 속도·Recall 및 두 엔진의 정답셋 기반 검색 품질은 측정하지 않았습니다(벡터 비교 미실시). 내장 RRF 라이선스 조건이 변경되거나 Elasticsearch 전용 기능이 필요해질 때 재검토합니다.
+
+#### 1) 비교 환경 · 이미지 Digest · 불가피한 설정 차이
+
+| 항목 | OpenSearch `3.10.1` | Elasticsearch `9.5.9` (무료 Basic) | `search-core` (`rust-api`) |
+|---|---|---|---|
+| **이미지 / 버전** | `opensearchproject/opensearch:3.10.1` (Lucene `10.6.0`) | `docker.elastic.co/elasticsearch/elasticsearch:9.5.9` (Lucene `10.5.2`) | Rust 단일 바이너리 (`9b631a0`) |
+| **Digest / 라이선스** | `sha256:e4376b22e50c281676aba06a35eefcb28c6481d956ac751c71f2a4551eb4a108` | `sha256:6c764ee6c0ba9b3abc25d153b726c59e221b9c0aa12acb5d0edb322d0e79b14b` · `/_license`: `basic` (`active`) | — |
+| **실행 격리** | Docker `--cpuset-cpus=0-3`, `2 GiB` Heap, `4 GiB` 메모리 상한 (단독) | Docker `--cpuset-cpus=0-3`, `2 GiB` Heap, `4 GiB` 메모리 상한 (단독) | `taskset -c 0-3` 네이티브 프로세스 (단독) |
+| **부하기 / 조건** | `fortio -r 0.00001 -p 50,75,90,95,99,99.9 -c 16 -qps 0 -t 10s` (`cpu 4-5`, 1 warmup + 7-run, `performance`, `kind` 정지) | 좌동 | 좌동 |
+
+#### 2) 200,000건 적재 (`1회 측정`) · 메모리 · 색인 크기 · 쿼리 전후 세그먼트 수
+
+| 엔진 | 전체 적재 시간 (`1회 측정`) | 적재 속도 (`1회 측정`) | 검증 문서 수 | 클라이언트 `VmHWM` | 서버 메모리 (적재 후 / 부하 후) | `cgroup memory.peak` | 디스크 색인 크기 | 세그먼트 수 (쿼리 전 / 후) |
+|---|---|---|---|---|---|---|---|---|
+| **OpenSearch `3.10.1`** | `38,271 ms` (`36,280` + `1,989 ms`) | `5,225.89 docs/s` (`retried=0`) | `200,000` | `45,004 KiB` (`43.95 MiB`) | `2.707 GiB` / `2.801 GiB` | `3,456,577,536 B` (`3,296.45 MiB`) | `166,851,466 B` (`159.12 MiB`) | `2` / `2` |
+| **Elasticsearch `9.5.9` Basic** | `74,425 ms` (`74,107` + `307 ms`) | `2,687.27 docs/s` (`retried=0`) | `200,000` | `42,420 KiB` (`41.43 MiB`) | `2.863 GiB` / `3.021 GiB` | `3,427,971,072` / `3,466,567,680 B` | `168,802,040 B` (`160.98 MiB`) | `6` / `6` |
+| **`search-core`** | `5,002.92 ms` (기동+스트리밍) | — | `200,000` | — | `399,612 KiB` / `405,620 KiB` RSS | — | — | — |
+
+#### 3) 200,000건 키워드 검색 성능 비교 (`7-run` 중앙값 · min–max · IQR, `limit=10`, 단위 `ms`)
+
+| 질의 | 엔진 | QPS 중앙값 (`min–max`, `IQR`) | `avg` | `p50` | `p75` | `p90` | `p95` | `p99` (`IQR`) | `p99.9` | 부하기 CPU (`cpu4-5`) | 총 `200` / 실패 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| **`quantum`** | OpenSearch `3.10.1` | `5,998.17` (`4,114.52–6,014.19`, `96.66`) | `2.667` | `2.344` | `3.340` | `4.458` | `5.261` | `6.933` (`0.181`) | `9.189` | `37.94% / 200%` | `400,515` / `0` |
+| **`quantum`** | ES `9.5.9` Basic | `5,369.01` (`3,446.03–5,386.38`, `381.32`) | `2.979` | `2.600` | `3.683` | `4.876` | `5.785` | `7.688` (`0.750`) | `10.261` | `35.92% / 200%` | `350,185` / `0` |
+| **`quantum`** | `search-core` | `19,793.32` (`19,679.43–19,992.76`, `70.26`) | `0.808` | `0.814` | `0.995` | `1.157` | `1.239` | `1.380` (`0.006`) | `1.600` | `37.10% / 200%` | `1,386,704` / `0` |
+| **`neural networks and learning`** | OpenSearch `3.10.1` | `4,725.62` (`4,563.66–4,772.20`, `34.09`) | `3.385` | `2.980` | `4.223` | `5.475` | `6.363` | `8.163` (`0.135`) | `12.437` | `50.30% / 200%` | `329,839` / `0` |
+| **`neural networks and learning`** | ES `9.5.9` Basic | `4,161.39` (`4,041.01–4,169.63`, `5.80`) | `3.844` | `3.438` | `4.764` | `6.122` | `7.002` | `8.893` (`0.057`) | `13.740` | `32.00% / 200%` | `290,190` / `0` |
+| **`neural networks and learning`** | `search-core` | `11,708.65` (`11,249.33–11,870.31`, `232.86`) | `1.366` | `1.329` | `1.691` | `1.978` | `2.251` | `2.458` (`0.019`) | `2.689` | `26.30% / 200%` | `817,648` / `0` |
+| **`quark-antiquark energies`** | OpenSearch `3.10.1` | `3,586.40` (`3,483.14–3,644.06`, `62.35`) | `4.460` | `4.086` | `5.455` | `6.821` | `7.760` | `9.606` (`0.312`) | `16.974` | `29.06% / 200%` | `251,646` / `0` |
+| **`quark-antiquark energies`** | ES `9.5.9` Basic | `3,372.90` (`3,164.77–3,375.81`, `58.73`) | `4.742` | `4.465` | `5.836` | `7.231` | `8.071` | `9.902` (`1.476`) | `16.727` | `28.80% / 200%` | `233,524` / `0` |
+| **`quark-antiquark energies`** | `search-core` | `3,576.70` (`3,550.24–3,625.56`, `40.78`) | `4.472` | `4.390` | `5.442` | `6.086` | `6.608` | `7.245` (`0.408`) | `8.513` | `16.14% / 200%` | `250,809` / `0` |
+
+> **비교 해석 시 유의사항**:
+> - **`search-core` 비대칭 조건**: `search-core`는 호스트 네이티브 프로세스로 실행되어 **Docker 네트워크를 거치지 않았고 영구 저장(디스크 색인·translog·복구)이 없는 순수 메모리 구조**입니다. OpenSearch `3.10.1`과 Elasticsearch `9.5.9`는 Docker 브리지/네트워크(`127.0.0.1:9200`)와 디스크 영구 저장 위에서 동작합니다.
+> - **질의별 처리량**: `quantum`과 `neural networks and learning`에서는 `search-core`의 처리량이 높지만, **`quark-antiquark energies`에서는 `search-core`(`3,576.70 QPS`)와 OpenSearch `3.10.1`(`3,586.40 QPS`)의 처리량이 비슷합니다.**
+> - **적재 시간 및 세그먼트 수**: 위 20만 건 적재 수치는 모두 **1회 측정** 결과이며, 적재 완료 시점의 세그먼트 수가 OpenSearch `2개`, Elasticsearch `6개`(쿼리 전후 `2/2`, `6/6` 유지)로 달랐습니다.
+> - **분석기 차이**: 두 엔진 모두 `TECH_TOKENS`(`c++`, `c#`, `f#`, `g++` 단어 경계 보존, `c++11` → `["c", "11"]`), 복합어 동시 추출(`quark-antiquark` + `quark` + `antiquark`), 영문 불용어 73종 제거를 적용하지만, `search-core`는 단일 `normalize_scientific_stem`을, OpenSearch `scientific_paper_analyzer`는 Lucene `word_delimiter_graph` + 다단계 `porter_stem`을 사용합니다.
+
 ---
 
 ## 빠른 시작
@@ -131,6 +177,13 @@ API_KEY=<YOUR_SECRET> GRPC_PORT=50051 cargo run --release -p rust-api
 
 # (선택) 초기 JSONL 논문 코퍼스 스트리밍 적재 + /ready 워밍업 게이트 활성화
 API_KEY=<YOUR_SECRET> MAX_IN_MEMORY_ITEMS=250000 INITIAL_CORPUS_JSONL=local-labs/datasets/arxiv-200k.jsonl GRPC_PORT=50051 cargo run --release -p rust-api
+
+# 로컬 OpenSearch 3.10.1 실행 (개발 전용, http://127.0.0.1:9200, 보안 플러그인 비활성)
+docker compose -f deploy/opensearch-local/compose.yaml up -d --wait
+OPENSEARCH_ALLOW_INSECURE=1 OPENSEARCH_URL=http://127.0.0.1:9200 cargo run --release -p opensearch-pipeline -- create-index --index arxiv_v1 --shards 1 --replicas 0
+OPENSEARCH_ALLOW_INSECURE=1 OPENSEARCH_URL=http://127.0.0.1:9200 cargo run --release -p opensearch-pipeline -- ingest --index arxiv_v1 --file local-labs/datasets/arxiv-200k.jsonl
+OPENSEARCH_ALLOW_INSECURE=1 OPENSEARCH_URL=http://127.0.0.1:9200 cargo run --release -p opensearch-pipeline -- search --index arxiv_v1 --query "quark-antiquark energies" --limit 5
+OPENSEARCH_ALLOW_INSECURE=1 OPENSEARCH_URL=http://127.0.0.1:9200 cargo run --release -p opensearch-pipeline -- explain --index arxiv_v1 --id 0704.0001 --query "quark-antiquark energies"
 ```
 
 ### Nix Flakes 재현 가능 빌드/개발 환경
@@ -199,6 +252,11 @@ docker run -e API_KEY=<YOUR_SECRET> -p 8080:8080 rust-api
 | `rust-api` / `grpc-service` | `GRPC_MAX_CONCURRENT_STREAMS` | `16` | gRPC 연결당 최대 동시 HTTP/2 스트림 수 `M` |
 | `rust-api` / `grpc-service` | `SHUTDOWN_DRAIN_TIMEOUT_SECS` | `15` | Graceful shutdown 시 HTTP+gRPC 합산 drain 대기 상한(범위 `1~300`초; Kubernetes에서는 `terminationGracePeriodSeconds`, 현재 `30`초보다 짧아야 함) |
 | `grpc-service` (단독 바이너리) | `GRPC_HOST` / `GRPC_PORT` | `0.0.0.0` / `50051` | 단독 gRPC 서버 실행 시 바인딩 호스트 및 포트 |
+| `opensearch-pipeline` | `OPENSEARCH_URL` | `https://127.0.0.1:9200` (insecure 시 `http://127.0.0.1:9200`) | OpenSearch 엔드포인트 (`https://` 기본; 임베디드 자격증명 불가) |
+| `opensearch-pipeline` | `OPENSEARCH_ALLOW_INSECURE` | `false` | `1`/`true` 명시 시에만 평문 `http://` 허용 (단, **`http://`에서는 비밀번호/API 키 전송 무조건 거부**) |
+| `opensearch-pipeline` | `OPENSEARCH_USER` / `OPENSEARCH_PASSWORD` | *(미설정)* | `https://` Basic 인증 자격증명 (`OPENSEARCH_API_KEY`와 동시 설정 불가) |
+| `opensearch-pipeline` | `OPENSEARCH_API_KEY` | *(미설정)* | `https://` `Authorization: ApiKey <key>` 인증 키 |
+| `opensearch-pipeline` | `OPENSEARCH_TIMEOUT_SECS` / `OPENSEARCH_MAX_RESPONSE_BYTES` | `30` / `16777216` (`16 MiB`) | 요청+본문 전체 타임아웃(`1~300s`) 및 응답 본문 바이트 상한(`4 KiB~64 MiB`) |
 
 > **참고**: 외부 RDB 어댑터 분리 이후 `DATABASE_URL`이 설정되어 있으면 무시되며, 기동 시 인메모리 휘발 저장임을 알리는 `WARN` 로그가 출력됩니다. `SIGTERM`/`SIGINT` 수신 시 진행 중인 코퍼스 적재 태스크를 `abort`하고 정상 종료 코드 `0`을 반환합니다.
 
@@ -265,6 +323,10 @@ curl http://localhost:8080/internal/probe
 │   │   ├── proto/items.proto
 │   │   ├── src/{lib.rs,main.rs}        # GrpcServerConfig, GuardedSearchStream, PermittedTcpStream, WritePolicy
 │   │   └── tests/                      # gRPC CRUD/스트리밍/인증/데드라인/연결 상한 테스트
+│   ├── opensearch-pipeline/            # [Independent OpenSearch Pipeline] ItemRepository/rust-api 비의존
+│   │   ├── src/{lib.rs,main.rs,cli.rs,client.rs,bulk.rs,config.rs,error.rs,mapping.rs,model.rs,query.rs}
+│   │   ├── benches/pipeline_bench.rs   # criterion 마이크로 벤치마크
+│   │   └── tests/                      # unit_and_dsl_test.rs, offline_pipeline_test.rs, live_opensearch_test.rs
 │   └── test-support/                   # [dev-dependencies 전용] 공용 arXiv 픽스처
 ├── tests/                              # 워크스페이스 HTTP 통합·설정·프로브·ItemRepo·로더/통합 서버 테스트
 │   ├── config_and_probe_test.rs
@@ -275,6 +337,7 @@ curl http://localhost:8080/internal/probe
 ├── Dockerfile                          # 멀티 스테이지 빌드 (보안 강화 + 자체 헬스체크)
 ├── k8s/                                # 기본 소규모 Deployment (RollingUpdate), Service, HPA (2~10 Pods)
 ├── deploy/arxiv-200k/                  # 20만 건 PVC 마운트 단일 Pod 독립 Deployment 예제 (Argo CD k8s/ 분리)
+├── deploy/opensearch-local/            # 로컬 개발·테스트 전용 OpenSearch 3.10.1 compose (보안 비활성, 127.0.0.1)
 ├── docs/images/                        # 벤치마크, Argo CD GitOps, HPA 오토스케일링 실측 캡처
 └── .github/workflows/
     └── ci-cd.yaml                      # CI/CD 파이프라인 (PR: RustSec + Clippy + Test + Bench no-run / main: GHCR)
@@ -296,7 +359,14 @@ curl http://localhost:8080/internal/probe
 - **[완료] Foundation (PR #11)**: 외부 RDB 코드를 [rdb-benchmark-lab](https://github.com/jinhosoon/rdb-benchmark-lab)으로 분리, 순수 Rust 역색인 + Okapi BM25 Top-K 엔진(`6,330 QPS`, `p99 170 µs`), `Arc<Item>` 64-Shard `RwLock`, Keyset 커서 페이징, Lock-free CAS RIF `503` 백프레셔, REST/gRPC 상수 시간 `API_KEY` 인증, `2.0 MB` 컨테이너 · Nix Flake · Argo CD + K8s HPA(`2 → 6` Pod 무중단 증설) 실측 검증
 - **[완료] Step 1-A — `crates/search-core` 독립 & 마이크로 벤치마크**: `SearchEngine`을 독립 순수 라이브러리 크레이트(`crates/search-core`)로 추출, `domain::constant_time_eq` 이동으로 `grpc-service → rust-api` 역의존 제거, `criterion` 벤치마크(`benches/bm25_bench.rs`) 및 CI `pull_request` / `clippy` / `cargo bench --no-run` 게이트 추가
 - **[완료] Step 1-B — 단일 프로세스 통합 & 과학 논문 분석기 & 200k 로더 (hardening 포함)**: 단일 프로세스 듀얼 포트(`GRPC_PORT` 설정 시 REST+gRPC 동일 `SearchEngine`·`LoadTracker` 공유, 양방향 조기 에러 전파, `SHUTDOWN_DRAIN_TIMEOUT_SECS` 기본 `15s` 상한, `localhost` 등 호스트명 바인딩), 기본 Fail-closed `WritePolicy`(루프백 예외 제거), gRPC `max_connection_age(300s)`/`max_connection_age_grace(30s)` 회수 · `64 KiB` 디코드 상한(`Code::OutOfRange`) · 스트림 본문 데드라인(`Code::DeadlineExceeded`) · 전역 연결/스트림 상한(`C=32`, `M=16`), 과학 논문 분석기(`TECH_TOKENS` 경계, 컴파일러 검증 `match` 영문 불용어 **73종**, 단일 `normalize_scientific_stem`, `U+212A` ASCII 폴딩), `arxiv-200k.jsonl` 스트리밍 로더(`take(128 KiB + 1)`, **`40,642 docs/s`**, `RSS 389.84 MB`), 워밍업 쓰기 게이트(`503 + Retry-After: 5` / `UNAVAILABLE`, 실패 시 `exit 1`), [deploy/arxiv-200k/deployment.yaml](deploy/arxiv-200k/deployment.yaml) 예제 + 코어 고정 7회 중앙값 실측(`server 0-3` / `loadgen 4-5`, `-r 0.00001`: `q=quantum` **`20,786 QPS`** / `p99 1.44 ms`, Keyset `94,316 QPS` / `p99 0.346 ms`, REST+gRPC 병행 `8,856 QPS` + `10,401 streams/s`, `MAX_CONCURRENCY=2` 공유 차단 `2,257,856`건 및 `rif=0` 복귀)
-- **[예정] Step 2 — `crates/opensearch-pipeline` (독립 설계)**: OpenSearch 과학 논문 전용 Custom Analyzer·매핑 튜닝, 20만 건 `arxiv-200k.jsonl` 비동기 스트리밍 `_bulk` 색인 파이프라인(메모리·처리량 프로파일링), LM 근거 탐색용 Hybrid Search(BM25 + Vector k-NN / RRF) 및 `search-core` vs `OpenSearch` 실측 비교
+- **[진행 중] Step 2 — `crates/opensearch-pipeline` (OpenSearch `3.10.1` 확정, 독립 설계)**:
+  - **엔진 비교·확정 및 어휘 파이프라인·스트리밍 `_bulk` 적재기** (**구현·실측 완료**, `feat/step2a-opensearch-lexical`): `ItemRepository`/`rust-api` 비의존 크레이트, 과학 논문 Custom Analyzer(`TECH_TOKENS`, `word_delimiter_graph`, 73종 불용어, `porter_stem`) 및 `dynamic: "strict"` 매핑, 스트리밍 `_bulk` 적재기(`128 KiB` 라인 캡, 항목별 `429` 재시도, `SIGINT`/`SIGTERM` `refresh_interval` 복구, `_count` 검증), BM25 Query DSL/`_explain`, OpenSearch `3.10.1` vs ES `9.5.9 Basic` vs `search-core` 20만 건 키워드 비교
+  - **예정**:
+    - alias 기반 색인 생애주기 명령(`init` · `upsert` · `delete` · `rebuild`) — 아직 미구현이며 쓰기 REST API 추가 전에 도입 예정
+    - 벡터 k-NN(`384`차원 `bge-small-en-v1.5`) 및 내장 Hybrid RRF 검색
+    - 논문 추가·수정·삭제 쓰기 REST API (`crates/opensearch-api`)
+    - Kubernetes StatefulSet·TLS·보안 플러그인 활성화 배포 (`deploy/opensearch-k8s/`)
+    - BEIR SciFact 검색 품질 평가 및 최종 비교 측정
 
 ## 보안 설계
 
