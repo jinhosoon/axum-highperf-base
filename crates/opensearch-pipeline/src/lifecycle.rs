@@ -68,6 +68,7 @@ pub struct AliasStatus {
     pub index: String,
     pub doc_count: u64,
     pub write_blocked: bool,
+    pub write_blocks: Vec<String>,
     pub refresh_interval: String,
 }
 
@@ -128,12 +129,26 @@ pub async fn init_alias_from_file(
     bulk_cfg: &BulkIngestConfig,
     cancel_rx: watch::Receiver<bool>,
 ) -> Result<InitAliasResult, PipelineError> {
+    let path_ref = path.as_ref();
     let existing = client.resolve_alias(alias).await?;
     if !existing.is_empty() {
         return Err(PipelineError::Validation(format!(
             "alias '{alias}' already exists (points to {existing:?}); init refuses to overwrite"
         )));
     }
+    if client.index_exists(alias).await? {
+        return Err(PipelineError::Validation(format!(
+            "concrete index '{alias}' already exists without an alias; init refuses before creating or loading"
+        )));
+    }
+    // Verify input file is readable before creating a new empty backing index.
+    let _probe = File::open(path_ref).await.map_err(|err| {
+        PipelineError::Io(std::io::Error::new(
+            err.kind(),
+            format!("cannot open init file '{}': {err}", path_ref.display()),
+        ))
+    })?;
+    drop(_probe);
 
     let new_index = generate_backing_index_name(alias)?;
     client
@@ -146,7 +161,7 @@ pub async fn init_alias_from_file(
     let stats = match ingest_jsonl_file_with_cancel(
         client,
         &new_index,
-        path,
+        path_ref,
         &cfg,
         cancel_rx.clone(),
     )
@@ -173,13 +188,43 @@ pub async fn init_alias_from_file(
     }
 
     if let Err(err) = client.add_alias(alias, &new_index).await {
+        let is_concurrent_init = err.to_string().contains("다른 init이 먼저 끝남");
+        if is_concurrent_init {
+            return Err(annotate_leftover_index(err, &new_index));
+        }
+        let is_uncertain = matches!(err, PipelineError::Http(_))
+            || matches!(err, PipelineError::UpstreamStatus { status, .. } if status >= 500);
+        if is_uncertain {
+            match client.resolve_alias(alias).await {
+                Ok(targets) if targets.as_slice() == [new_index.as_str()] => {
+                    return Ok(InitAliasResult {
+                        alias: alias.as_str().to_string(),
+                        index: new_index.as_str().to_string(),
+                        stats,
+                    });
+                }
+                Ok(targets) if targets.is_empty() => {
+                    return Err(annotate_leftover_index(err, &new_index));
+                }
+                Ok(targets) => {
+                    return Err(PipelineError::Validation(format!(
+                        "init alias '{alias}' add result was uncertain ({err}); alias currently points to {targets:?}. Check with status before deleting '{new_index}'"
+                    )));
+                }
+                Err(check_err) => {
+                    return Err(PipelineError::Validation(format!(
+                        "init alias '{alias}' add result was uncertain ({err}) and re-check failed ({check_err}). Check with status before deleting '{new_index}'"
+                    )));
+                }
+            }
+        }
         return Err(annotate_leftover_index(err, &new_index));
     }
 
     let after = client.resolve_alias(alias).await?;
     if after.as_slice() != [new_index.as_str()] {
         return Err(PipelineError::Validation(format!(
-            "post-init alias verification failed for '{alias}': expected ['{new_index}'], got {after:?}. Inspect via GET /_alias/{alias}"
+            "post-init alias verification failed for '{alias}': expected ['{new_index}'], got {after:?}. Check with status (GET /_alias/{alias})"
         )));
     }
 
@@ -195,6 +240,14 @@ fn annotate_leftover_index(err: PipelineError, index: &IndexName) -> PipelineErr
         " [new index '{index}' was NOT auto-deleted; inspect via GET /{index}/_count or remove manually via DELETE /{index}]"
     );
     match err {
+        PipelineError::Io(io_err) => PipelineError::Io(std::io::Error::new(
+            io_err.kind(),
+            format!("{io_err}{hint}"),
+        )),
+        PipelineError::WriteBlocked { doc_id, reason } => PipelineError::WriteBlocked {
+            doc_id,
+            reason: format!("{reason}{hint}"),
+        },
         PipelineError::Cancelled(msg) => PipelineError::Cancelled(format!("{msg}{hint}")),
         PipelineError::Validation(msg) => PipelineError::Validation(format!("{msg}{hint}")),
         PipelineError::Http(msg) => PipelineError::Http(format!("{msg}{hint}")),
@@ -528,6 +581,7 @@ pub async fn alias_status(
         index: index.as_str().to_string(),
         doc_count,
         write_blocked: settings.write_blocked,
+        write_blocks: settings.write_blocks,
         refresh_interval: settings.refresh_interval,
     })
 }

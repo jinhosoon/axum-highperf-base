@@ -8,7 +8,7 @@ use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::routing::{get, post, put};
+use axum::routing::{get, head, post, put};
 use axum::{Json, Router};
 use opensearch_pipeline::bulk::ingest_jsonl_file;
 use opensearch_pipeline::cli::{run_from_args, CliCommand};
@@ -49,7 +49,7 @@ async fn spawn_lifecycle_mock(
     let app = Router::new()
         .route("/_alias/{alias}", get(handle_get_alias))
         .route("/_aliases", post(handle_post_aliases))
-        .route("/{index}", put(handle_put_index))
+        .route("/{index}", head(handle_head_index).put(handle_put_index))
         .route("/{index}/_alias", get(handle_get_index_aliases))
         .route(
             "/{index}/_settings",
@@ -107,6 +107,17 @@ async fn handle_post_aliases(
         }
     }
     Json(json!({ "acknowledged": true }))
+}
+
+async fn handle_head_index(
+    State(state): State<Arc<Mutex<LifecycleMockState>>>,
+    Path(index): Path<String>,
+) -> StatusCode {
+    if state.lock().await.indices.contains_key(&index) {
+        StatusCode::OK
+    } else {
+        StatusCode::NOT_FOUND
+    }
 }
 
 async fn handle_put_index(
@@ -424,6 +435,7 @@ async fn init_refuses_existing_alias_count_mismatch_and_cancel_leaves_no_alias()
         let mut s = state.lock().await;
         s.count_override = None;
         s.delay_bulk_ms = 120;
+        s.bulk_call_count = 0;
     }
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let cancel_state = state.clone();

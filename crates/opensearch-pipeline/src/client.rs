@@ -55,7 +55,25 @@ pub struct ClusterHealth {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexSettingsSummary {
     pub write_blocked: bool,
+    pub write_block_active: bool,
+    pub read_only: bool,
+    pub read_only_allow_delete: bool,
+    pub write_blocks: Vec<String>,
     pub refresh_interval: String,
+    pub number_of_shards: u32,
+    pub number_of_replicas: u32,
+}
+
+fn parse_bool_setting(val: Option<&serde_json::Value>) -> bool {
+    match val {
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::String(s)) => s.eq_ignore_ascii_case("true"),
+        _ => false,
+    }
+}
+
+fn is_cluster_block_body(body: &str) -> bool {
+    body.contains("cluster_block_exception")
 }
 
 #[derive(Deserialize)]
@@ -281,7 +299,7 @@ impl OpenSearchClient {
         Ok(aliases)
     }
 
-    /// Adds an alias pointing to `index` (`POST /_aliases`).
+    /// Adds an alias pointing to `index` with `is_write_index: true` (`POST /_aliases`).
     pub async fn add_alias(
         &self,
         alias: &IndexName,
@@ -294,12 +312,35 @@ impl OpenSearchClient {
         }
         let body = json!({
             "actions": [
-                { "add": { "index": index.as_str(), "alias": alias.as_str() } }
+                {
+                    "add": {
+                        "index": index.as_str(),
+                        "alias": alias.as_str(),
+                        "is_write_index": true
+                    }
+                }
             ]
         });
-        let resp: AliasesResp = self
+        let resp: AliasesResp = match self
             .send_json(Method::POST, "/_aliases", Some(&body))
-            .await?;
+            .await
+        {
+            Ok(r) => r,
+            Err(PipelineError::UpstreamStatus {
+                status: 500,
+                body_preview,
+            }) if body_preview.contains("illegal_state_exception")
+                && body_preview.contains("more than one write index") =>
+            {
+                return Err(PipelineError::UpstreamStatus {
+                    status: 500,
+                    body_preview: format!(
+                        "다른 init이 먼저 끝남 (alias '{alias}' write index conflict): {body_preview}"
+                    ),
+                });
+            }
+            Err(err) => return Err(err),
+        };
         if !resp.acknowledged {
             return Err(PipelineError::upstream(
                 502,
@@ -309,7 +350,7 @@ impl OpenSearchClient {
         Ok(())
     }
 
-    /// Reads `index.blocks.write` and `index.refresh_interval` (`GET /{index}/_settings`).
+    /// Reads `index.blocks.*`, `index.refresh_interval`, and shard/replica counts (`GET /{index}/_settings`).
     pub async fn get_index_settings_summary(
         &self,
         index: &IndexName,
@@ -322,23 +363,51 @@ impl OpenSearchClient {
             .and_then(|v| v.get("settings"))
             .and_then(|v| v.get("index"));
 
-        let write_blocked = match idx_settings
-            .and_then(|v| v.get("blocks"))
-            .and_then(|v| v.get("write"))
-        {
-            Some(serde_json::Value::Bool(b)) => *b,
-            Some(serde_json::Value::String(s)) => s.eq_ignore_ascii_case("true"),
-            _ => false,
-        };
+        let blocks = idx_settings.and_then(|v| v.get("blocks"));
+        let write_block_active = parse_bool_setting(blocks.and_then(|v| v.get("write")));
+        let read_only = parse_bool_setting(blocks.and_then(|v| v.get("read_only")));
+        let read_only_allow_delete =
+            parse_bool_setting(blocks.and_then(|v| v.get("read_only_allow_delete")));
+
+        let mut write_blocks = Vec::new();
+        if write_block_active {
+            write_blocks.push("write".to_string());
+        }
+        if read_only {
+            write_blocks.push("read_only".to_string());
+        }
+        if read_only_allow_delete {
+            write_blocks.push("read_only_allow_delete".to_string());
+        }
+
         let refresh_interval = idx_settings
             .and_then(|v| v.get("refresh_interval"))
             .and_then(|v| v.as_str())
             .unwrap_or("1s")
             .to_string();
 
+        let parse_u32 = |key: &str, default: u32| -> u32 {
+            idx_settings
+                .and_then(|v| v.get(key))
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                })
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(default)
+        };
+        let number_of_shards = parse_u32("number_of_shards", 1);
+        let number_of_replicas = parse_u32("number_of_replicas", 0);
+
         Ok(IndexSettingsSummary {
-            write_blocked,
+            write_blocked: !write_blocks.is_empty(),
+            write_block_active,
+            read_only,
+            read_only_allow_delete,
+            write_blocks,
             refresh_interval,
+            number_of_shards,
+            number_of_replicas,
         })
     }
 
@@ -487,7 +556,7 @@ impl OpenSearchClient {
                 Err(PipelineError::UpstreamStatus {
                     status: 403,
                     body_preview,
-                }) => {
+                }) if is_cluster_block_body(&body_preview) => {
                     return Err(PipelineError::WriteBlocked {
                         doc_id: pending
                             .first()
@@ -597,7 +666,7 @@ impl OpenSearchClient {
                 Err(PipelineError::UpstreamStatus {
                     status: 403,
                     body_preview,
-                }) => {
+                }) if is_cluster_block_body(&body_preview) => {
                     return Err(PipelineError::WriteBlocked {
                         doc_id: pending.first().cloned().unwrap_or_default(),
                         reason: body_preview,

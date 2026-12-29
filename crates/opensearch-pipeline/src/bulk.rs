@@ -191,10 +191,15 @@ pub fn is_retryable_status(status: u16) -> bool {
     matches!(status, 429 | 502 | 503 | 504)
 }
 
+fn is_cluster_block_error(err: Option<&BulkErrorDetail>) -> bool {
+    err.and_then(|e| e.error_type.as_deref()) == Some("cluster_block_exception")
+}
+
 /// Inspects an OpenSearch `_bulk` index response 1:1 against the submitted batch.
 ///
 /// - `2xx` items succeed.
-/// - `403` items (e.g. write block) fail immediately with [`PipelineError::WriteBlocked`] (never retried).
+/// - `403` items with `cluster_block_exception` fail immediately with [`PipelineError::WriteBlocked`] (never retried).
+/// - Other `403` items (e.g. `security_exception`) fail immediately with [`PipelineError::BulkPartialFailure`] (never retried).
 /// - `429` / `502` / `503` / `504` items are collected into `retry_entries` so only failed docs are retried.
 /// - Any non-retryable failure (e.g. `400 mapper_parsing_exception`) returns [`PipelineError::BulkPartialFailure`].
 pub fn extract_retryable_failures(
@@ -253,7 +258,7 @@ pub fn extract_retryable_failures(
             .unwrap_or_else(|| format!("HTTP status {}", result.status));
         let reason = truncate_utf8_preview(&raw_reason, MAX_UPSTREAM_BODY_PREVIEW_BYTES);
 
-        if result.status == 403 {
+        if result.status == 403 && is_cluster_block_error(result.error.as_ref()) {
             return Err(PipelineError::WriteBlocked { doc_id, reason });
         }
 
@@ -348,7 +353,7 @@ pub(crate) fn extract_delete_failures(
             .unwrap_or_else(|| format!("HTTP status {}", result.status));
         let reason = truncate_utf8_preview(&raw_reason, MAX_UPSTREAM_BODY_PREVIEW_BYTES);
 
-        if result.status == 403 {
+        if result.status == 403 && is_cluster_block_error(result.error.as_ref()) {
             return Err(PipelineError::WriteBlocked { doc_id, reason });
         }
 
