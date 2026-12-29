@@ -3,7 +3,9 @@ use uuid::Uuid;
 
 use domain::{
     error::AppError,
-    model::{CreateItem, Item, ItemPage, PageQuery, ScoredItem, SearchQuery, UpdateItem},
+    model::{
+        CorpusItemInput, CreateItem, Item, ItemPage, PageQuery, ScoredItem, SearchQuery, UpdateItem,
+    },
     port::ItemRepository,
 };
 
@@ -85,6 +87,15 @@ impl ItemRepo {
     pub async fn index_batch(&self, inputs: Vec<CreateItem>) -> Result<usize, AppError> {
         match self {
             Self::Memory(engine) => engine.index_batch(inputs).await,
+        }
+    }
+
+    pub async fn index_corpus_batch(
+        &self,
+        inputs: Vec<CorpusItemInput>,
+    ) -> Result<usize, AppError> {
+        match self {
+            Self::Memory(engine) => engine.index_corpus_batch(inputs).await,
         }
     }
 

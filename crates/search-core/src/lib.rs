@@ -17,7 +17,8 @@ pub use analyzer::{
 use domain::{
     error::AppError,
     model::{
-        CreateItem, Item, ItemPage, PageCursor, PageQuery, ScoredItem, SearchQuery, UpdateItem,
+        CorpusItemInput, CreateItem, Item, ItemPage, PageCursor, PageQuery, ScoredItem,
+        SearchQuery, UpdateItem,
     },
     port::ItemRepository,
 };
@@ -211,10 +212,12 @@ impl InvertedIndex {
             return Vec::new();
         }
 
-        let query_terms: HashSet<String> = tokenize(query.query()).into_iter().collect();
+        let mut query_terms: Vec<String> = tokenize(query.query());
         if query_terms.is_empty() {
             return Vec::new();
         }
+        query_terms.sort();
+        query_terms.dedup();
 
         let avgdl = (self.total_eff_len as f64) / total_docs;
         let safe_avgdl = if avgdl > 0.0 { avgdl } else { 1.0 };
@@ -344,8 +347,8 @@ impl SearchEngine {
 
     /// 대량 코퍼스 스트리밍 적재용 배치 색인 (`index → shards[0..64]` 고정 순서 준수 및 취소 안전성 보장)
     ///
-    /// - 락 획득 전에 도메인 검증(`Item::try_new`)을 마쳐 락 보유 시간을 최소화합니다.
-    /// - 하나의 `index` 쓰기 락 안에서 최대 `inputs.len()`건을 일괄 반영하여 건별 락 획득 오버헤드를 줄입니다.
+    /// - 락 획득 전에 도메인 검증(`Item::try_new`)과 배치 내 중복 ID 검사를 마쳐 락 보유 시간을 최소화합니다.
+    /// - 커밋 직전에 기존 샤드 맵 중복 ID를 확인해 중복 발견 시 부분 삽입 없이 배치 전체를 거부합니다.
     /// - 배치 전체 건수(`inputs.len()`)를 원자적으로 예약하며, 남은 용량이 부족하면 부분 삽입 없이 전체 배치를 `AppError::TooManyRequests`로 거부합니다.
     pub async fn index_batch(&self, inputs: Vec<CreateItem>) -> Result<usize, AppError> {
         if inputs.is_empty() {
@@ -355,6 +358,39 @@ impl SearchEngine {
         let mut validated = Vec::with_capacity(inputs.len());
         for input in inputs {
             validated.push(Arc::new(Item::try_new(input)?));
+        }
+
+        self.commit_validated_batch(validated).await
+    }
+
+    /// 결정론적 코퍼스 문서 배치 색인 (`UUID v5`, arXiv `YYMM` 시각 또는 `UNIX_EPOCH`)
+    ///
+    /// - 배치 내 중복 ID 또는 이미 색인된 ID가 하나라도 있으면 부분 삽입 없이 배치 전체를 거부합니다.
+    pub async fn index_corpus_batch(
+        &self,
+        inputs: Vec<CorpusItemInput>,
+    ) -> Result<usize, AppError> {
+        if inputs.is_empty() {
+            return Ok(0);
+        }
+
+        let mut validated = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            validated.push(Arc::new(Item::try_new_from_corpus(input)?));
+        }
+
+        self.commit_validated_batch(validated).await
+    }
+
+    async fn commit_validated_batch(&self, validated: Vec<Arc<Item>>) -> Result<usize, AppError> {
+        let mut seen_in_batch = HashSet::with_capacity(validated.len());
+        for item in &validated {
+            if !seen_in_batch.insert(item.id) {
+                return Err(AppError::BadRequest(format!(
+                    "Duplicate item id '{}' within batch",
+                    item.id
+                )));
+            }
         }
 
         let mut idx = self.index.write().await;
@@ -372,7 +408,18 @@ impl SearchEngine {
             }
         }
 
-        // 모든 `.await`가 끝난 뒤 용량을 원자적으로 예약하고 삽입·역색인을 커밋 (Future 취소 시 누수 0)
+        // 모든 `.await`가 끝난 뒤 기존 중복 여부 및 용량을 커밋 전에 원자적으로 검사 (부분 삽입·누수 0)
+        for (s_idx, guard) in &shard_guards {
+            for item in &by_shard[*s_idx] {
+                if guard.contains_key(&item.id) {
+                    return Err(AppError::BadRequest(format!(
+                        "Duplicate item id '{}' already exists",
+                        item.id
+                    )));
+                }
+            }
+        }
+
         let batch_len = by_shard.iter().map(Vec::len).sum::<usize>();
         self.try_reserve_many(batch_len)?;
 

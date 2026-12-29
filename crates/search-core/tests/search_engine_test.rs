@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use domain::{
     error::AppError,
-    model::{CreateItem, PageQuery, SearchQuery, UpdateItem},
+    model::{CorpusItemInput, CreateItem, PageQuery, SearchQuery, UpdateItem},
     port::ItemRepository,
 };
 use search_core::SearchEngine;
@@ -344,4 +344,141 @@ async fn index_batch_and_readiness_gate_enforce_bounds_and_atomicity() {
 
     engine.set_ready(true);
     assert!(engine.is_ready());
+}
+
+#[tokio::test]
+async fn deterministic_corpus_matches_ids_scores_and_cross_engine_cursors() {
+    let docs: Vec<CorpusItemInput> = REAL_ARXIV_PAPERS
+        .iter()
+        .enumerate()
+        .map(|(i, (title, content))| CorpusItemInput {
+            arxiv_id: Some(format!("0704.000{}", i + 1)),
+            title: (*title).to_string(),
+            content: (*content).to_string(),
+        })
+        .collect();
+
+    let engine_a = SearchEngine::new();
+    let engine_b = SearchEngine::new();
+
+    // Load with different batch sizes (1 vs 3)
+    for doc in &docs {
+        assert_eq!(engine_a.index_corpus_batch(vec![doc.clone()]).await.unwrap(), 1);
+    }
+    for chunk in docs.chunks(3) {
+        assert_eq!(engine_b.index_corpus_batch(chunk.to_vec()).await.unwrap(), chunk.len());
+    }
+
+    assert_eq!(engine_a.len(), docs.len());
+    assert_eq!(engine_b.len(), docs.len());
+
+    // All document IDs match across both engines
+    let page_a_all = engine_a.find_page(PageQuery::try_new(Some(10), None).unwrap()).await.unwrap();
+    let page_b_all = engine_b.find_page(PageQuery::try_new(Some(10), None).unwrap()).await.unwrap();
+    let ids_a: Vec<Uuid> = page_a_all.items.iter().map(|it| it.id).collect();
+    let ids_b: Vec<Uuid> = page_b_all.items.iter().map(|it| it.id).collect();
+    assert_eq!(ids_a, ids_b);
+
+    // Single-term and multi-term search order and f64 scores match bit-for-bit
+    for q in ["quantum", "quantum graph cubes", "diphoton energy gluon"] {
+        let hits_a = engine_a
+            .search(SearchQuery::try_new(q, Some(10)).unwrap())
+            .await
+            .unwrap();
+        let hits_b = engine_b
+            .search(SearchQuery::try_new(q, Some(10)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(hits_a.len(), hits_b.len(), "query={q}");
+        for (ha, hb) in hits_a.iter().zip(hits_b.iter()) {
+            assert_eq!(ha.item.id, hb.item.id, "query={q}");
+            assert_eq!(ha.score.to_bits(), hb.score.to_bits(), "query={q}");
+        }
+    }
+
+    // Cross-engine cursor continuity: next_cursor from A works seamlessly on B
+    let first_a = engine_a.find_page(PageQuery::try_new(Some(2), None).unwrap()).await.unwrap();
+    assert!(first_a.has_more);
+    let cursor_from_a = first_a.next_cursor.as_deref().expect("cursor from A");
+    let second_a = engine_a
+        .find_page(PageQuery::try_new(Some(2), Some(cursor_from_a)).unwrap())
+        .await
+        .unwrap();
+    let second_b = engine_b
+        .find_page(PageQuery::try_new(Some(2), Some(cursor_from_a)).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        second_a.items.iter().map(|it| it.id).collect::<Vec<_>>(),
+        second_b.items.iter().map(|it| it.id).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn index_corpus_batch_rejects_in_batch_and_existing_duplicates_atomically() {
+    let engine = SearchEngine::new();
+    let first_two: Vec<CorpusItemInput> = REAL_ARXIV_PAPERS[..2]
+        .iter()
+        .enumerate()
+        .map(|(i, (title, content))| CorpusItemInput {
+            arxiv_id: Some(format!("0704.000{}", i + 1)),
+            title: (*title).to_string(),
+            content: (*content).to_string(),
+        })
+        .collect();
+    assert_eq!(engine.index_corpus_batch(first_two.clone()).await.unwrap(), 2);
+
+    let before_hits = engine
+        .search(SearchQuery::try_new("quantum graph cubes", Some(10)).unwrap())
+        .await
+        .unwrap();
+    let before_pairs: Vec<(Uuid, u64)> = before_hits
+        .iter()
+        .map(|h| (h.item.id, h.score.to_bits()))
+        .collect();
+
+    // 1. In-batch duplicate (doc 3 + doc 4 + doc 3) -> whole batch rejected, len stays 2
+    let in_batch_dup = vec![
+        CorpusItemInput {
+            arxiv_id: Some("0704.0003".to_string()),
+            title: REAL_ARXIV_PAPERS[2].0.to_string(),
+            content: REAL_ARXIV_PAPERS[2].1.to_string(),
+        },
+        CorpusItemInput {
+            arxiv_id: Some("0704.0004".to_string()),
+            title: REAL_ARXIV_PAPERS[3].0.to_string(),
+            content: REAL_ARXIV_PAPERS[3].1.to_string(),
+        },
+        CorpusItemInput {
+            arxiv_id: Some("0704.0003".to_string()),
+            title: REAL_ARXIV_PAPERS[2].0.to_string(),
+            content: REAL_ARXIV_PAPERS[2].1.to_string(),
+        },
+    ];
+    let err_in_batch = engine.index_corpus_batch(in_batch_dup).await.unwrap_err();
+    assert!(matches!(err_in_batch, AppError::BadRequest(_)));
+    assert_eq!(engine.len(), 2);
+
+    // 2. Existing-ID duplicate (doc 5 + existing doc 1) -> whole batch rejected, len stays 2
+    let existing_dup = vec![
+        CorpusItemInput {
+            arxiv_id: Some("0704.0005".to_string()),
+            title: REAL_ARXIV_PAPERS[4].0.to_string(),
+            content: REAL_ARXIV_PAPERS[4].1.to_string(),
+        },
+        first_two[0].clone(),
+    ];
+    let err_existing = engine.index_corpus_batch(existing_dup).await.unwrap_err();
+    assert!(matches!(err_existing, AppError::BadRequest(_)));
+    assert_eq!(engine.len(), 2);
+
+    let after_hits = engine
+        .search(SearchQuery::try_new("quantum graph cubes", Some(10)).unwrap())
+        .await
+        .unwrap();
+    let after_pairs: Vec<(Uuid, u64)> = after_hits
+        .iter()
+        .map(|h| (h.item.id, h.score.to_bits()))
+        .collect();
+    assert_eq!(before_pairs, after_pairs);
 }

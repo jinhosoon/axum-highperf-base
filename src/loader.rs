@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::time::Instant;
 
-use domain::{error::AppError, model::CreateItem};
+use domain::{error::AppError, model::CorpusItemInput};
 use serde::Deserialize;
 use tokio::fs::File;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
@@ -16,6 +16,8 @@ pub const MAX_JSONL_LINE_BYTES: usize = 128 * 1024;
 
 #[derive(Debug, Deserialize)]
 struct CorpusJsonlRecord {
+    #[serde(default)]
+    arxiv_id: Option<String>,
     title: String,
     content: String,
 }
@@ -27,10 +29,27 @@ pub struct CorpusLoadStats {
     pub elapsed_ms: u128,
 }
 
-/// JSONL 논문 코퍼스(`{"title": "...", "content": "..."}`)를 줄 단위로 스트리밍 적재하고
+fn attach_batch_line_range(err: AppError, start_line: usize, end_line: usize) -> AppError {
+    match err {
+        AppError::BadRequest(msg) => AppError::BadRequest(format!(
+            "Corpus JSONL batch lines {start_line}..={end_line}: {msg}"
+        )),
+        AppError::TooManyRequests(msg) => AppError::TooManyRequests(format!(
+            "Corpus JSONL batch lines {start_line}..={end_line}: {msg}"
+        )),
+        AppError::Internal(msg) => AppError::Internal(format!(
+            "Corpus JSONL batch lines {start_line}..={end_line}: {msg}"
+        )),
+        other => other,
+    }
+}
+
+/// JSONL 논문 코퍼스(`{"arxiv_id"?: "...", "title": "...", "content": "..."}`)를 줄 단위로 스트리밍 적재하고
 /// 완료 시에만 `repo.set_ready(true)`로 `/ready` 워밍업 게이트를 개방합니다.
 ///
-/// - 적재 실패(파일 미존재, 잘못된 JSON, 용량 초과 등) 시 `ready`는 `false`(`503`)로 유지되어
+/// - 코퍼스 문서 ID는 `UUID v5`로 결정론적이며(`arxiv_id` 기반 또는 길이 포함 `title`/`content` 기반),
+///   `created_at`은 `YYMM.NNNN`/`YYMM.NNNNN`이면 해당 월 1일 00:00 UTC, 그 외·미지정이면 `UNIX_EPOCH`입니다.
+/// - 적재 실패(파일 미존재, 잘못된 JSON, 중복 ID, 용량 초과 등) 시 `ready`는 `false`(`503`)로 유지되어
 ///   불완전한 인덱스에 프로덕션 트래픽이 유입되는 것을 차단합니다.
 pub async fn load_corpus_jsonl(
     repo: &ItemRepo,
@@ -52,6 +71,8 @@ pub async fn load_corpus_jsonl(
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut line_buf = Vec::with_capacity(4 * 1024);
     let mut batch = Vec::with_capacity(effective_batch);
+    let mut batch_start_line: Option<usize> = None;
+    let mut batch_end_line = 0usize;
     let mut loaded_docs = 0usize;
     let mut batches = 0usize;
     let mut line_no = 0usize;
@@ -93,21 +114,36 @@ pub async fn load_corpus_jsonl(
             AppError::BadRequest(format!("Invalid JSON at corpus line {line_no}: {err}"))
         })?;
 
-        batch.push(CreateItem {
+        if batch_start_line.is_none() {
+            batch_start_line = Some(line_no);
+        }
+        batch_end_line = line_no;
+        batch.push(CorpusItemInput {
+            arxiv_id: rec.arxiv_id,
             title: rec.title,
             content: rec.content,
         });
 
         if batch.len() >= effective_batch {
             let chunk = std::mem::replace(&mut batch, Vec::with_capacity(effective_batch));
-            loaded_docs += repo.index_batch(chunk).await?;
+            let start_line = batch_start_line.take().unwrap_or(line_no);
+            let end_line = batch_end_line;
+            loaded_docs += repo
+                .index_corpus_batch(chunk)
+                .await
+                .map_err(|err| attach_batch_line_range(err, start_line, end_line))?;
             batches += 1;
             tokio::task::yield_now().await;
         }
     }
 
     if !batch.is_empty() {
-        loaded_docs += repo.index_batch(batch).await?;
+        let start_line = batch_start_line.unwrap_or(line_no);
+        let end_line = batch_end_line;
+        loaded_docs += repo
+            .index_corpus_batch(batch)
+            .await
+            .map_err(|err| attach_batch_line_range(err, start_line, end_line))?;
         batches += 1;
     }
 

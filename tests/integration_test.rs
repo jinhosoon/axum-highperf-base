@@ -573,3 +573,46 @@ async fn keyset_pagination_api_validates_cursor_and_traverses_pages() {
     let unique: std::collections::HashSet<&String> = collected_ids.iter().collect();
     assert_eq!(unique.len(), 5);
 }
+
+#[tokio::test]
+async fn post_item_ignores_client_supplied_id_and_created_at() {
+    let app = create_router(ItemRepo::in_memory(), &test_config(None), WritePolicy::AllowAll);
+    let client_id = "00000000-0000-0000-0000-000000000042";
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/items")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "id": client_id,
+                        "created_at": "2000-01-01T00:00:00Z",
+                        "title": REAL_ARXIV_PAPERS[0].0,
+                        "content": REAL_ARXIV_PAPERS[0].1
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let created = read_json(res.into_body()).await;
+    let server_id = created["id"].as_str().unwrap();
+    assert_ne!(server_id, client_id);
+    assert_ne!(created["created_at"].as_str().unwrap(), "2000-01-01T00:00:00Z");
+
+    let forged_get = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/items/{client_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(forged_get.status(), StatusCode::NOT_FOUND);
+}

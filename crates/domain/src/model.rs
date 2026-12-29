@@ -259,11 +259,59 @@ pub struct CreateItem {
     pub content: String,
 }
 
+/// 코퍼스 일괄 적재 전용 입력 모델 (클라이언트 API `CreateItem`과 분리해 외부 ID 지정을 방지)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CorpusItemInput {
+    pub arxiv_id: Option<String>,
+    pub title: String,
+    pub content: String,
+}
+
 /// 아이템 수정 요청 모델 (부분 업데이트)
 #[derive(Debug, Deserialize)]
 pub struct UpdateItem {
     pub title: Option<String>,
     pub content: Option<String>,
+}
+
+fn deterministic_content_id(title: &str, content: &str) -> Uuid {
+    let mut payload = Vec::with_capacity(16 + title.len() + content.len());
+    payload.extend_from_slice(&(title.len() as u64).to_be_bytes());
+    payload.extend_from_slice(title.as_bytes());
+    payload.extend_from_slice(&(content.len() as u64).to_be_bytes());
+    payload.extend_from_slice(content.as_bytes());
+    Uuid::new_v5(&Uuid::NAMESPACE_URL, &payload)
+}
+
+fn parse_arxiv_created_at(arxiv_id: &str) -> Timestamp {
+    let Some((ym, seq)) = arxiv_id.split_once('.') else {
+        return Timestamp::UNIX_EPOCH;
+    };
+    if ym.len() != 4
+        || !ym.bytes().all(|b| b.is_ascii_digit())
+        || !(4..=5).contains(&seq.len())
+        || !seq.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Timestamp::UNIX_EPOCH;
+    }
+    let Ok(yy) = ym[0..2].parse::<i16>() else {
+        return Timestamp::UNIX_EPOCH;
+    };
+    let Ok(month) = ym[2..4].parse::<i8>() else {
+        return Timestamp::UNIX_EPOCH;
+    };
+    if !(1..=12).contains(&month) {
+        return Timestamp::UNIX_EPOCH;
+    }
+    let year = if yy >= 91 { 1900 + yy } else { 2000 + yy };
+    let Ok(date) = jiff::civil::Date::new(year, month, 1) else {
+        return Timestamp::UNIX_EPOCH;
+    };
+    jiff::tz::TimeZone::UTC
+        .to_ambiguous_zoned(date.at(0, 0, 0, 0))
+        .compatible()
+        .map(|zdt| zdt.timestamp())
+        .unwrap_or(Timestamp::UNIX_EPOCH)
 }
 
 impl Item {
@@ -277,6 +325,38 @@ impl Item {
             title,
             content,
             created_at: Timestamp::now(),
+        })
+    }
+
+    /// 코퍼스 문서를 결정론적 ID(`UUID v5`)와 시각(arXiv `YYMM` 1일 00:00 UTC 또는 `UNIX_EPOCH`)으로 생성
+    pub fn try_new_from_corpus(input: CorpusItemInput) -> Result<Self, AppError> {
+        let title = ItemTitle::try_new(&input.title)?;
+        let content = ItemContent::try_new(input.content)?;
+        let normalized_arxiv_id = input
+            .arxiv_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let (id, created_at) = match normalized_arxiv_id {
+            Some(arxiv_id) => (
+                Uuid::new_v5(
+                    &Uuid::NAMESPACE_URL,
+                    format!("https://arxiv.org/abs/{arxiv_id}").as_bytes(),
+                ),
+                parse_arxiv_created_at(arxiv_id),
+            ),
+            None => (
+                deterministic_content_id(title.as_str(), content.as_str()),
+                Timestamp::UNIX_EPOCH,
+            ),
+        };
+
+        Ok(Self {
+            id,
+            title,
+            content,
+            created_at,
         })
     }
 
