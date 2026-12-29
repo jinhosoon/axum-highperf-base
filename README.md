@@ -179,7 +179,7 @@ API_KEY=<YOUR_SECRET> GRPC_PORT=50051 cargo run --release -p rust-api
 API_KEY=<YOUR_SECRET> MAX_IN_MEMORY_ITEMS=250000 INITIAL_CORPUS_JSONL=local-labs/datasets/arxiv-200k.jsonl GRPC_PORT=50051 cargo run --release -p rust-api
 
 # 로컬 OpenSearch 3.10.1 실행 (개발 전용, http://127.0.0.1:9200, 보안 플러그인 비활성)
-docker compose -f deploy/opensearch-local/compose.yaml up -d
+docker compose -f deploy/opensearch-local/compose.yaml up -d --wait
 OPENSEARCH_ALLOW_INSECURE=1 OPENSEARCH_URL=http://127.0.0.1:9200 cargo run --release -p opensearch-pipeline -- create-index --index arxiv_v1 --shards 1 --replicas 0
 OPENSEARCH_ALLOW_INSECURE=1 OPENSEARCH_URL=http://127.0.0.1:9200 cargo run --release -p opensearch-pipeline -- ingest --index arxiv_v1 --file local-labs/datasets/arxiv-200k.jsonl
 OPENSEARCH_ALLOW_INSECURE=1 OPENSEARCH_URL=http://127.0.0.1:9200 cargo run --release -p opensearch-pipeline -- search --index arxiv_v1 --query "quark-antiquark energies" --limit 5

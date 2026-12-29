@@ -35,6 +35,9 @@ struct MockState {
     return_oversized_200_on_search: bool,
     stall_body_ms: u64,
     delay_bulk_ms: u64,
+    fail_settings_disable_500: bool,
+    delay_restore_ms: u64,
+    restore_started: Option<Arc<tokio::sync::Notify>>,
     last_explain_id: Option<String>,
     last_search_body: Option<Value>,
 }
@@ -127,10 +130,33 @@ async fn handle_settings_put(
     Path(_index): Path<String>,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
+    let mut fail_disable = false;
+    let mut delay_restore_ms = 0;
+    let mut notify = None;
     if let Some(interval) = body["index"]["refresh_interval"].as_str() {
-        state.lock().await.refresh_intervals.push(interval.to_string());
+        let mut s = state.lock().await;
+        s.refresh_intervals.push(interval.to_string());
+        if interval == "-1" && s.fail_settings_disable_500 {
+            fail_disable = true;
+        } else if interval == "1s" {
+            delay_restore_ms = s.delay_restore_ms;
+            notify = s.restore_started.clone();
+        }
     }
-    Json(json!({ "acknowledged": true }))
+    if let Some(n) = notify {
+        n.notify_one();
+    }
+    if delay_restore_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(delay_restore_ms)).await;
+    }
+    if fail_disable {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "simulated_disable_failure_after_apply" })),
+        )
+            .into_response();
+    }
+    (StatusCode::OK, Json(json!({ "acknowledged": true }))).into_response()
 }
 
 async fn handle_refresh(
@@ -180,7 +206,7 @@ async fn handle_bulk(
     let delay_ms = {
         let mut s = state.lock().await;
         let mut ids = Vec::with_capacity(lines.len() / 2);
-        for pair in lines.chunks_exact(2) {
+        for pair in lines.as_chunks::<2>().0 {
             let meta: Value = serde_json::from_str(pair[0]).expect("valid action JSON");
             ids.push(meta["index"]["_id"].as_str().unwrap().to_string());
         }
@@ -196,7 +222,7 @@ async fn handle_bulk(
     let mut items = Vec::new();
     let mut any_errors = false;
 
-    for (doc_idx, pair) in lines.chunks_exact(2).enumerate() {
+    for (doc_idx, pair) in lines.as_chunks::<2>().0.iter().enumerate() {
         let meta: Value = serde_json::from_str(pair[0]).expect("valid action JSON");
         let doc: Value = serde_json::from_str(pair[1]).expect("valid source JSON");
         let id = meta["index"]["_id"].as_str().unwrap().to_string();
@@ -776,6 +802,9 @@ async fn cli_ingest_sigterm_subprocess_cancels_cleanly_and_restores_refresh() {
         ])
         .env("OPENSEARCH_ALLOW_INSECURE", "1")
         .env("OPENSEARCH_URL", format!("http://{addr}"))
+        .env_remove("OPENSEARCH_API_KEY")
+        .env_remove("OPENSEARCH_USER")
+        .env_remove("OPENSEARCH_PASSWORD")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -977,6 +1006,94 @@ async fn mock_ingest_cancelled_at_eof_with_unsent_pending_batch_returns_cancelle
     assert!(s.bulk_requests.is_empty());
     assert_eq!(s.refresh_intervals, vec!["-1", "1s"]);
     assert_eq!(s.refresh_calls, 0);
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn mock_ingest_restores_refresh_when_disable_fails_after_apply() {
+    let state = Arc::new(Mutex::new(MockState {
+        index_created: true,
+        fail_settings_disable_500: true,
+        ..Default::default()
+    }));
+    let (addr, server_handle) = spawn_mock_opensearch(state.clone()).await;
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "step2a_disable_fail_{}.jsonl",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let rec = json!({
+        "arxiv_id": "0704.0001",
+        "categories": "['hep-ph']",
+        "title": REAL_ARXIV_PAPERS[0].0,
+        "content": REAL_ARXIV_PAPERS[0].1
+    });
+    std::fs::write(&tmp_path, format!("{rec}\n")).unwrap();
+
+    let cfg = OpenSearchConfig::new_insecure_http(format!("http://{addr}")).unwrap();
+    let client = OpenSearchClient::new(cfg).unwrap();
+    let index = IndexName::try_new("arxiv_disable_fail").unwrap();
+
+    let err = ingest_jsonl_file(&client, &index, &tmp_path, &BulkIngestConfig::default())
+        .await
+        .unwrap_err();
+    let _ = std::fs::remove_file(&tmp_path);
+
+    assert!(matches!(
+        err,
+        PipelineError::UpstreamStatus { status: 500, .. }
+    ));
+    let s = state.lock().await;
+    assert_eq!(s.refresh_intervals, vec!["-1", "1s"]);
+    assert!(s.bulk_requests.is_empty());
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn mock_ingest_retries_refresh_restore_when_dropped_during_restore() {
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let state = Arc::new(Mutex::new(MockState {
+        index_created: true,
+        delay_restore_ms: 200,
+        restore_started: Some(notify.clone()),
+        ..Default::default()
+    }));
+    let (addr, server_handle) = spawn_mock_opensearch(state.clone()).await;
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "step2a_drop_restore_{}.jsonl",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let rec = json!({
+        "arxiv_id": "0704.0001",
+        "categories": "['hep-ph']",
+        "title": REAL_ARXIV_PAPERS[0].0,
+        "content": REAL_ARXIV_PAPERS[0].1
+    });
+    std::fs::write(&tmp_path, format!("{rec}\n")).unwrap();
+
+    let cfg = OpenSearchConfig::new_insecure_http(format!("http://{addr}")).unwrap();
+    let client = OpenSearchClient::new(cfg).unwrap();
+    let index = IndexName::try_new("arxiv_drop_restore").unwrap();
+
+    let bulk_cfg = BulkIngestConfig::default();
+    tokio::select! {
+        res = ingest_jsonl_file(&client, &index, &tmp_path, &bulk_cfg) => {
+            panic!("expected future to be dropped while restore is in flight, got {res:?}");
+        }
+        () = notify.notified() => {}
+    }
+
+    for _ in 0..50 {
+        if state.lock().await.refresh_intervals == vec!["-1", "1s", "1s"] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = std::fs::remove_file(&tmp_path);
+    assert_eq!(state.lock().await.refresh_intervals, vec!["-1", "1s", "1s"]);
 
     server_handle.abort();
 }

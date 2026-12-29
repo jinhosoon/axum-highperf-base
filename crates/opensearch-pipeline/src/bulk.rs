@@ -311,7 +311,8 @@ pub async fn ingest_jsonl_file(
 /// - Restores `refresh_interval = "1s"` even when errors, OS cancellation, or future drop occur.
 /// - When `cancel_rx` triggers, stops spawning new batches, drains in-flight tasks cleanly, and returns
 ///   [`PipelineError::Cancelled`].
-/// - When `verify_document_count` is true, checks `post_count == pre_count + total_docs`.
+/// - When `verify_document_count` is true, checks `post_count == file_docs` when `pre_count == 0`,
+///   or `max(pre_count, file_docs) <= post_count <= pre_count + file_docs` otherwise.
 pub async fn ingest_jsonl_file_with_cancel(
     client: &OpenSearchClient,
     index: &IndexName,
@@ -330,8 +331,21 @@ pub async fn ingest_jsonl_file_with_cancel(
     };
 
     let mut refresh_guard = if cfg.disable_refresh_during_ingest {
-        client.set_refresh_interval(index, "-1").await?;
-        Some(RefreshRestoreGuard::new(client.clone(), index.clone()))
+        let mut guard = RefreshRestoreGuard::new(client.clone(), index.clone());
+        if let Err(err) = client.set_refresh_interval(index, "-1").await {
+            match client.set_refresh_interval(index, "1s").await {
+                Ok(()) => guard.disarm(),
+                Err(restore_err) => {
+                    tracing::warn!(
+                        error = %restore_err,
+                        index = %index,
+                        "Failed to restore refresh_interval after failed disable request"
+                    );
+                }
+            }
+            return Err(err);
+        }
+        Some(guard)
     } else {
         None
     };
@@ -339,16 +353,18 @@ pub async fn ingest_jsonl_file_with_cancel(
     let ingest_res = ingest_batches_inner(client, index, path_ref, cfg, cancel_rx).await;
 
     if let Some(guard) = refresh_guard.as_mut() {
-        guard.disarm();
-        if let Err(restore_err) = client.set_refresh_interval(index, "1s").await {
-            if ingest_res.is_ok() {
-                return Err(restore_err);
+        match client.set_refresh_interval(index, "1s").await {
+            Ok(()) => guard.disarm(),
+            Err(restore_err) => {
+                if ingest_res.is_ok() {
+                    return Err(restore_err);
+                }
+                tracing::warn!(
+                    error = %restore_err,
+                    index = %index,
+                    "Failed to restore refresh_interval after aborted/cancelled ingest"
+                );
             }
-            tracing::warn!(
-                error = %restore_err,
-                index = %index,
-                "Failed to restore refresh_interval after aborted/cancelled ingest"
-            );
         }
     }
 

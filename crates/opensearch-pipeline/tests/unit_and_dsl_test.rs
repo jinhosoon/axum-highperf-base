@@ -198,9 +198,25 @@ fn paper_document_legacy_ids_and_strict_categories_validation_work() {
         .to_string()
         .contains("line 9"));
 
-    // Reject path traversal, double slashes, empty title, or limits exceeding domain::model
-    assert!(PaperDocument::try_new("../evil", "Title", "Body", vec![]).is_err());
-    assert!(PaperDocument::try_new("a//b", "Title", "Body", vec![]).is_err());
+    // Reject path traversal, double slashes, percent/quote/query/fragment/backslash, empty title, or limits exceeding domain::model
+    for bad_id in [
+        "../evil",
+        "a//b",
+        "hep-th%2F9901001",
+        "0704\"0001",
+        "0704?a",
+        "0704#b",
+        "0704\\c",
+    ] {
+        assert!(
+            PaperDocument::try_new(bad_id, "Title", "Body", vec![]).is_err(),
+            "expected error for bad doc id {bad_id:?}"
+        );
+        assert!(
+            encode_doc_id_for_path(bad_id).is_err(),
+            "expected encode error for bad doc id {bad_id:?}"
+        );
+    }
     assert!(PaperDocument::try_new("0704.0001", "   ", "Body", vec![]).is_err());
     assert!(PaperDocument::try_new(
         "0704.0001",

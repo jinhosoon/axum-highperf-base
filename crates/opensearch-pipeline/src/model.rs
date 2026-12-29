@@ -36,10 +36,10 @@ pub fn validate_doc_id(raw: &str) -> Result<String, PipelineError> {
     if !id
         .as_bytes()
         .iter()
-        .all(|&b| b.is_ascii_graphic() && !matches!(b, b'?' | b'#' | b'\\'))
+        .all(|&b| b.is_ascii_graphic() && !matches!(b, b'?' | b'#' | b'\\' | b'%' | b'"'))
     {
         return Err(PipelineError::Validation(
-            "arxiv_id contains forbidden whitespace, control, or URL query/fragment characters"
+            "arxiv_id contains forbidden whitespace, control, quote, percent, or URL query/fragment characters"
                 .into(),
         ));
     }
