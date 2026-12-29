@@ -1,5 +1,6 @@
 //! Async HTTP client for OpenSearch index management, `_analyze`, `_bulk`, `_search`, and `_explain`.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -55,8 +56,55 @@ pub struct ClusterHealth {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexSettingsSummary {
     pub write_blocked: bool,
+    pub write_block_active: bool,
+    pub read_only: bool,
+    pub read_only_allow_delete: bool,
+    pub write_blocks: Vec<String>,
     pub refresh_interval: String,
+    pub number_of_shards: u32,
+    pub number_of_replicas: u32,
 }
+
+fn parse_bool_setting(val: Option<&serde_json::Value>) -> bool {
+    match val {
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::String(s)) => s.eq_ignore_ascii_case("true"),
+        _ => false,
+    }
+}
+
+fn is_cluster_block_body(body: &str) -> bool {
+    body.contains("cluster_block_exception")
+}
+
+/// Active `*reindex` task entry returned by `GET /_tasks?actions=*reindex&detailed=true`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReindexTaskInfo {
+    pub task_id: String,
+    pub description: String,
+}
+
+/// Response status from `GET /_tasks/{task_id}` for an async `_reindex` job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReindexTaskStatus {
+    pub completed: bool,
+    pub version_conflicts: u64,
+    pub created: u64,
+    pub failures: Vec<String>,
+    pub error: Option<String>,
+}
+
+/// Outcome of an atomic single-shot alias swap request (`POST /_aliases`).
+#[derive(Debug)]
+pub enum SwapAliasError {
+    /// Definitive HTTP `4xx` rejection from OpenSearch (safe to unlock if alias still points to `old`).
+    Definitive4xx { status: u16, body: String },
+    /// Uncertain outcome (timeout, transport error, `5xx`, or unacknowledged): MUST NOT unlock `old`.
+    Uncertain(PipelineError),
+}
+
+/// Hard-coded client timeout for atomic alias swap requests (independent of `OPENSEARCH_TIMEOUT_SECS`).
+pub const ALIAS_SWAP_CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Deserialize)]
 struct ShardsMeta {
@@ -149,6 +197,18 @@ impl OpenSearchClient {
         number_of_shards: u32,
         number_of_replicas: u32,
     ) -> Result<(), PipelineError> {
+        self.create_scientific_index_with_refresh(index, number_of_shards, number_of_replicas, "1s")
+            .await
+    }
+
+    /// Creates a new scientific paper index with an explicit initial `refresh_interval`.
+    pub async fn create_scientific_index_with_refresh(
+        &self,
+        index: &IndexName,
+        number_of_shards: u32,
+        number_of_replicas: u32,
+        refresh_interval: &str,
+    ) -> Result<(), PipelineError> {
         if !(1..=64).contains(&number_of_shards) {
             return Err(PipelineError::Validation(
                 "number_of_shards must be within 1..=64".into(),
@@ -159,11 +219,322 @@ impl OpenSearchClient {
                 "number_of_replicas must be within 0..=16".into(),
             ));
         }
-        let body = build_scientific_index_definition(number_of_shards, number_of_replicas, "1s")?;
+        let body =
+            build_scientific_index_definition(number_of_shards, number_of_replicas, refresh_interval)?;
         let _: serde_json::Value = self
             .send_json(Method::PUT, &format!("/{index}"), Some(&body))
             .await?;
         Ok(())
+    }
+
+    /// Blocks writes on an index via `PUT /{index}/_block/write`.
+    ///
+    /// Requires both `acknowledged` and `shards_acknowledged` to be `true`.
+    pub async fn block_index_write(&self, index: &IndexName) -> Result<(), PipelineError> {
+        #[derive(Deserialize)]
+        struct BlockResp {
+            #[serde(default)]
+            acknowledged: bool,
+            #[serde(default)]
+            shards_acknowledged: bool,
+        }
+        let resp: BlockResp = self
+            .send_json(Method::PUT, &format!("/{index}/_block/write"), None::<&()>)
+            .await?;
+        if !resp.acknowledged || !resp.shards_acknowledged {
+            return Err(PipelineError::upstream(
+                502,
+                &format!(
+                    "_block/write on '{index}' incomplete: acknowledged={}, shards_acknowledged={}",
+                    resp.acknowledged, resp.shards_acknowledged
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reads primary shard `max_seq_no` values (`-1` for empty shards) via `_stats?level=shards`.
+    pub async fn get_primary_max_seq_nos(
+        &self,
+        index: &IndexName,
+    ) -> Result<BTreeMap<u32, i64>, PipelineError> {
+        let path = format!(
+            "/{index}/_stats?level=shards&filter_path=indices.*.shards.*.seq_no,indices.*.shards.*.routing.primary"
+        );
+        let resp: serde_json::Value = self.send_json(Method::GET, &path, None::<&()>).await?;
+        let shards_obj = resp
+            .get("indices")
+            .and_then(|v| v.get(index.as_str()))
+            .and_then(|v| v.get("shards"))
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| {
+                PipelineError::upstream(
+                    502,
+                    &format!("_stats response for '{index}' missing indices.{index}.shards"),
+                )
+            })?;
+
+        let mut map = BTreeMap::new();
+        for (shard_key, copies) in shards_obj {
+            let shard_id: u32 = shard_key.parse().map_err(|_| {
+                PipelineError::upstream(
+                    502,
+                    &format!("invalid shard key '{shard_key}' in _stats for '{index}'"),
+                )
+            })?;
+            let Some(entries) = copies.as_array() else {
+                continue;
+            };
+            for entry in entries {
+                let is_primary = entry
+                    .get("routing")
+                    .and_then(|v| v.get("primary"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if !is_primary {
+                    continue;
+                }
+                let seq_no = entry
+                    .get("seq_no")
+                    .and_then(|v| v.get("max_seq_no"))
+                    .and_then(|v| v.as_i64())
+                    .ok_or_else(|| {
+                        PipelineError::upstream(
+                            502,
+                            &format!(
+                                "primary shard {shard_id} on '{index}' missing seq_no.max_seq_no"
+                            ),
+                        )
+                    })?;
+                map.insert(shard_id, seq_no);
+            }
+        }
+        Ok(map)
+    }
+
+    /// Starts an asynchronous `_reindex?wait_for_completion=false` copy with `op_type: "create"`.
+    pub async fn start_reindex_async(
+        &self,
+        source: &IndexName,
+        dest: &IndexName,
+    ) -> Result<String, PipelineError> {
+        #[derive(Deserialize)]
+        struct StartReindexResp {
+            task: String,
+        }
+        let body = json!({
+            "source": { "index": source.as_str() },
+            "dest": { "index": dest.as_str(), "op_type": "create" }
+        });
+        let resp: StartReindexResp = self
+            .send_json(
+                Method::POST,
+                "/_reindex?wait_for_completion=false",
+                Some(&body),
+            )
+            .await?;
+        if resp.task.trim().is_empty() {
+            return Err(PipelineError::upstream(
+                502,
+                "_reindex response returned an empty task id",
+            ));
+        }
+        Ok(resp.task)
+    }
+
+    /// Fetches status of an async `_reindex` task (`GET /_tasks/{task_id}`).
+    pub async fn get_task_status(
+        &self,
+        task_id: &str,
+    ) -> Result<ReindexTaskStatus, PipelineError> {
+        let resp: serde_json::Value = self
+            .send_json(Method::GET, &format!("/_tasks/{task_id}"), None::<&()>)
+            .await?;
+        let completed = resp
+            .get("completed")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let error = resp.get("error").map(|v| v.to_string());
+        let response_obj = resp.get("response");
+        let version_conflicts = response_obj
+            .and_then(|r| r.get("version_conflicts"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let created = response_obj
+            .and_then(|r| r.get("created"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let failures = response_obj
+            .and_then(|r| r.get("failures"))
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().map(|v| v.to_string()).collect())
+            .unwrap_or_default();
+
+        Ok(ReindexTaskStatus {
+            completed,
+            version_conflicts,
+            created,
+            failures,
+            error,
+        })
+    }
+
+    /// Best-effort cancellation of a running task (`POST /_tasks/{task_id}/_cancel`).
+    ///
+    /// Note: OpenSearch returns HTTP `200` with `node_failures` (`resource_not_found_exception`)
+    /// when a task has already completed.
+    pub async fn cancel_task(&self, task_id: &str) -> Result<(), PipelineError> {
+        let _: serde_json::Value = self
+            .send_json(
+                Method::POST,
+                &format!("/_tasks/{task_id}/_cancel"),
+                None::<&()>,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Atomically swaps `alias` from `old_index` to `new_index` in a single non-retried request.
+    ///
+    /// Always uses [`ALIAS_SWAP_CLIENT_TIMEOUT`] (`30s`) regardless of `OPENSEARCH_TIMEOUT_SECS`.
+    pub async fn swap_alias_atomic(
+        &self,
+        alias: &IndexName,
+        old_index: &IndexName,
+        new_index: &IndexName,
+    ) -> Result<(), SwapAliasError> {
+        let body = json!({
+            "actions": [
+                {
+                    "remove": {
+                        "index": old_index.as_str(),
+                        "alias": alias.as_str(),
+                        "must_exist": true
+                    }
+                },
+                {
+                    "add": {
+                        "index": new_index.as_str(),
+                        "alias": alias.as_str(),
+                        "is_write_index": true
+                    }
+                }
+            ]
+        });
+        let req = self
+            .request(
+                Method::POST,
+                "/_aliases?cluster_manager_timeout=10s&timeout=10s",
+            )
+            .timeout(ALIAS_SWAP_CLIENT_TIMEOUT)
+            .json(&body);
+
+        let (status, bytes) = self
+            .send_bounded_with_timeout(req, ALIAS_SWAP_CLIENT_TIMEOUT)
+            .await
+            .map_err(SwapAliasError::Uncertain)?;
+
+        if status.is_client_error() {
+            return Err(SwapAliasError::Definitive4xx {
+                status: status.as_u16(),
+                body: String::from_utf8_lossy(&bytes).into_owned(),
+            });
+        }
+        if !status.is_success() {
+            return Err(SwapAliasError::Uncertain(PipelineError::upstream(
+                status.as_u16(),
+                &String::from_utf8_lossy(&bytes),
+            )));
+        }
+
+        #[derive(Deserialize)]
+        struct AliasesResp {
+            #[serde(default)]
+            acknowledged: bool,
+        }
+        let resp: AliasesResp = serde_json::from_slice(&bytes)
+            .map_err(|e| SwapAliasError::Uncertain(PipelineError::from(e)))?;
+        if !resp.acknowledged {
+            return Err(SwapAliasError::Uncertain(PipelineError::upstream(
+                502,
+                &format!("alias swap '{alias}': '{old_index}' -> '{new_index}' not acknowledged"),
+            )));
+        }
+        Ok(())
+    }
+
+    /// Clears `index.blocks.write` only (`PUT /{index}/_settings`).
+    ///
+    /// Intentionally leaves `read_only` and `read_only_allow_delete` untouched because those
+    /// are typically applied by cluster disk watermarks or operators for other reasons.
+    pub async fn unlock_index_write(&self, index: &IndexName) -> Result<(), PipelineError> {
+        let body = json!({ "index": { "blocks": { "write": false } } });
+        let _: serde_json::Value = self
+            .send_json(Method::PUT, &format!("/{index}/_settings"), Some(&body))
+            .await?;
+        Ok(())
+    }
+
+    /// Lists currently running `*reindex` tasks (`GET /_tasks?actions=*reindex&detailed=true`).
+    pub async fn list_active_reindex_tasks(&self) -> Result<Vec<ReindexTaskInfo>, PipelineError> {
+        let resp: serde_json::Value = self
+            .send_json(
+                Method::GET,
+                "/_tasks?actions=*reindex&detailed=true",
+                None::<&()>,
+            )
+            .await?;
+        for field in ["node_failures", "task_failures"] {
+            if let Some(arr) = resp.get(field).and_then(|v| v.as_array()) {
+                if !arr.is_empty() {
+                    return Err(PipelineError::upstream(
+                        502,
+                        &format!(
+                            "_tasks response reported {} entry/entries in '{field}'",
+                            arr.len()
+                        ),
+                    ));
+                }
+            }
+        }
+        let mut tasks = Vec::new();
+        if let Some(nodes) = resp.get("nodes").and_then(|v| v.as_object()) {
+            for node in nodes.values() {
+                if let Some(node_tasks) = node.get("tasks").and_then(|v| v.as_object()) {
+                    for (task_id, detail) in node_tasks {
+                        let description = detail
+                            .get("description")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        tasks.push(ReindexTaskInfo {
+                            task_id: task_id.clone(),
+                            description,
+                        });
+                    }
+                }
+            }
+        }
+        tasks.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+        Ok(tasks)
+    }
+
+    /// Checks whether any `index-aliases` task is queued in `GET /_cluster/pending_tasks`.
+    pub async fn has_pending_alias_tasks(&self) -> Result<bool, PipelineError> {
+        let resp: serde_json::Value = self
+            .send_json(Method::GET, "/_cluster/pending_tasks", None::<&()>)
+            .await?;
+        let Some(tasks) = resp.get("tasks").and_then(|v| v.as_array()) else {
+            return Err(PipelineError::upstream(
+                502,
+                "_cluster/pending_tasks response missing 'tasks' array",
+            ));
+        };
+        Ok(tasks.iter().any(|t| {
+            t.get("source")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.contains("index-aliases"))
+        }))
     }
 
     /// Updates `index.refresh_interval` (`PUT /{index}/_settings`).
@@ -281,7 +652,7 @@ impl OpenSearchClient {
         Ok(aliases)
     }
 
-    /// Adds an alias pointing to `index` (`POST /_aliases`).
+    /// Adds an alias pointing to `index` with `is_write_index: true` (`POST /_aliases`).
     pub async fn add_alias(
         &self,
         alias: &IndexName,
@@ -294,12 +665,35 @@ impl OpenSearchClient {
         }
         let body = json!({
             "actions": [
-                { "add": { "index": index.as_str(), "alias": alias.as_str() } }
+                {
+                    "add": {
+                        "index": index.as_str(),
+                        "alias": alias.as_str(),
+                        "is_write_index": true
+                    }
+                }
             ]
         });
-        let resp: AliasesResp = self
+        let resp: AliasesResp = match self
             .send_json(Method::POST, "/_aliases", Some(&body))
-            .await?;
+            .await
+        {
+            Ok(r) => r,
+            Err(PipelineError::UpstreamStatus {
+                status: 500,
+                body_preview,
+            }) if body_preview.contains("illegal_state_exception")
+                && body_preview.contains("more than one write index") =>
+            {
+                return Err(PipelineError::UpstreamStatus {
+                    status: 500,
+                    body_preview: format!(
+                        "다른 init이 먼저 끝남 (alias '{alias}' write index conflict): {body_preview}"
+                    ),
+                });
+            }
+            Err(err) => return Err(err),
+        };
         if !resp.acknowledged {
             return Err(PipelineError::upstream(
                 502,
@@ -309,7 +703,7 @@ impl OpenSearchClient {
         Ok(())
     }
 
-    /// Reads `index.blocks.write` and `index.refresh_interval` (`GET /{index}/_settings`).
+    /// Reads `index.blocks.*`, `index.refresh_interval`, and shard/replica counts (`GET /{index}/_settings`).
     pub async fn get_index_settings_summary(
         &self,
         index: &IndexName,
@@ -322,23 +716,51 @@ impl OpenSearchClient {
             .and_then(|v| v.get("settings"))
             .and_then(|v| v.get("index"));
 
-        let write_blocked = match idx_settings
-            .and_then(|v| v.get("blocks"))
-            .and_then(|v| v.get("write"))
-        {
-            Some(serde_json::Value::Bool(b)) => *b,
-            Some(serde_json::Value::String(s)) => s.eq_ignore_ascii_case("true"),
-            _ => false,
-        };
+        let blocks = idx_settings.and_then(|v| v.get("blocks"));
+        let write_block_active = parse_bool_setting(blocks.and_then(|v| v.get("write")));
+        let read_only = parse_bool_setting(blocks.and_then(|v| v.get("read_only")));
+        let read_only_allow_delete =
+            parse_bool_setting(blocks.and_then(|v| v.get("read_only_allow_delete")));
+
+        let mut write_blocks = Vec::new();
+        if write_block_active {
+            write_blocks.push("write".to_string());
+        }
+        if read_only {
+            write_blocks.push("read_only".to_string());
+        }
+        if read_only_allow_delete {
+            write_blocks.push("read_only_allow_delete".to_string());
+        }
+
         let refresh_interval = idx_settings
             .and_then(|v| v.get("refresh_interval"))
             .and_then(|v| v.as_str())
             .unwrap_or("1s")
             .to_string();
 
+        let parse_u32 = |key: &str, default: u32| -> u32 {
+            idx_settings
+                .and_then(|v| v.get(key))
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                })
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(default)
+        };
+        let number_of_shards = parse_u32("number_of_shards", 1);
+        let number_of_replicas = parse_u32("number_of_replicas", 0);
+
         Ok(IndexSettingsSummary {
-            write_blocked,
+            write_blocked: !write_blocks.is_empty(),
+            write_block_active,
+            read_only,
+            read_only_allow_delete,
+            write_blocks,
             refresh_interval,
+            number_of_shards,
+            number_of_replicas,
         })
     }
 
@@ -487,7 +909,7 @@ impl OpenSearchClient {
                 Err(PipelineError::UpstreamStatus {
                     status: 403,
                     body_preview,
-                }) => {
+                }) if is_cluster_block_body(&body_preview) => {
                     return Err(PipelineError::WriteBlocked {
                         doc_id: pending
                             .first()
@@ -597,7 +1019,7 @@ impl OpenSearchClient {
                 Err(PipelineError::UpstreamStatus {
                     status: 403,
                     body_preview,
-                }) => {
+                }) if is_cluster_block_body(&body_preview) => {
                     return Err(PipelineError::WriteBlocked {
                         doc_id: pending.first().cloned().unwrap_or_default(),
                         reason: body_preview,
@@ -726,8 +1148,16 @@ impl OpenSearchClient {
         &self,
         req: RequestBuilder,
     ) -> Result<(StatusCode, Vec<u8>), PipelineError> {
+        self.send_bounded_with_timeout(req, self.config.request_timeout())
+            .await
+    }
+
+    async fn send_bounded_with_timeout(
+        &self,
+        req: RequestBuilder,
+        timeout: Duration,
+    ) -> Result<(StatusCode, Vec<u8>), PipelineError> {
         let limit_bytes = self.config.max_response_bytes();
-        let timeout = self.config.request_timeout();
 
         let fut = async move {
             let mut resp = req.send().await.map_err(PipelineError::from_reqwest)?;

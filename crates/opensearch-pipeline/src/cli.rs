@@ -13,7 +13,7 @@ use crate::config::{
 use crate::error::PipelineError;
 use crate::lifecycle::{
     alias_status, delete_ids_from_alias, ensure_not_aliased_index, init_alias_from_file,
-    upsert_jsonl_to_alias, DEFAULT_ALIAS_NAME,
+    rebuild_alias, unlock_alias_write, upsert_jsonl_to_alias, DEFAULT_ALIAS_NAME,
 };
 use crate::model::MAX_SEARCH_LIMIT;
 use crate::query::{build_scientific_search_body, MultiMatchType, ScientificSearchRequest};
@@ -40,6 +40,12 @@ pub enum CliCommand {
         bulk_cfg: BulkIngestConfig,
     },
     Status {
+        alias: IndexName,
+    },
+    Unlock {
+        alias: IndexName,
+    },
+    Rebuild {
         alias: IndexName,
     },
     CreateIndex {
@@ -90,6 +96,10 @@ Commands:
   delete          --ids-file <path> [--alias papers] [--batch-docs 1..20000] [--max-batch-mb 1..5] [--concurrency 1..8] [--max-retries 0..5]
                     (주의: 응답을 못 받아 재시도하면 이미 지운 ID가 not_found로 집계될 수 있음)
   status          [--alias papers]
+  unlock          [--alias papers]
+                    (주의: rebuild 프로세스가 끝난 것을 확인한 뒤에만 실행)
+  rebuild         [--alias papers]
+                    (검색 중단 없이 새 색인으로 복사 후 원자적 alias 교체; 복사 중 쓰기 거부, 옛 색인은 잠긴 채 보존)
   create-index    --index <name> [--shards 1..64] [--replicas 0..16]
   analyze         --index <name> --text <text> [--analyzer scientific_paper_analyzer]
   ingest          --index <name> --file <jsonl> [--batch-docs 1..20000] [--max-batch-mb 1..5] [--concurrency 1..8] [--max-retries 0..5] [--no-count-check]
@@ -121,6 +131,8 @@ impl CliCommand {
             "upsert" => parse_upsert(&rest),
             "delete" => parse_delete(&rest),
             "status" => parse_status(&rest),
+            "unlock" => parse_unlock(&rest),
+            "rebuild" => parse_rebuild(&rest),
             "create-index" => parse_create_index(&rest),
             "analyze" => parse_analyze(&rest),
             "ingest" => parse_ingest(&rest),
@@ -221,6 +233,19 @@ pub async fn run_command(cmd: CliCommand, cfg: OpenSearchConfig) -> Result<Strin
             let client = OpenSearchClient::new(cfg)?;
             let status = alias_status(&client, &alias).await?;
             Ok(serde_json::to_string_pretty(&status)?)
+        }
+        CliCommand::Unlock { alias } => {
+            let client = OpenSearchClient::new(cfg)?;
+            let res = unlock_alias_write(&client, &alias).await?;
+            Ok(serde_json::to_string_pretty(&res)?)
+        }
+        CliCommand::Rebuild { alias } => {
+            let client = OpenSearchClient::new(cfg)?;
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            let signal_handle = spawn_termination_signal_watcher(cancel_tx);
+            let res = rebuild_alias(&client, &alias, cancel_rx).await;
+            signal_handle.abort();
+            Ok(serde_json::to_string_pretty(&res?)?)
         }
         CliCommand::CreateIndex {
             index,
@@ -518,6 +543,44 @@ fn parse_status(args: &[String]) -> Result<CliCommand, PipelineError> {
     }
 
     Ok(CliCommand::Status { alias })
+}
+
+fn parse_unlock(args: &[String]) -> Result<CliCommand, PipelineError> {
+    let mut alias = IndexName::try_new(DEFAULT_ALIAS_NAME)?;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--alias" => alias = IndexName::try_new(next_value(args, &mut i, "--alias")?)?,
+            other => {
+                return Err(PipelineError::Validation(format!(
+                    "unexpected flag '{other}' for unlock"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    Ok(CliCommand::Unlock { alias })
+}
+
+fn parse_rebuild(args: &[String]) -> Result<CliCommand, PipelineError> {
+    let mut alias = IndexName::try_new(DEFAULT_ALIAS_NAME)?;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--alias" => alias = IndexName::try_new(next_value(args, &mut i, "--alias")?)?,
+            other => {
+                return Err(PipelineError::Validation(format!(
+                    "unexpected flag '{other}' for rebuild"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    Ok(CliCommand::Rebuild { alias })
 }
 
 fn parse_create_index(args: &[String]) -> Result<CliCommand, PipelineError> {
