@@ -55,6 +55,11 @@ pub enum PipelineError {
         first_status: u16,
         first_reason: String,
     },
+
+    #[error(
+        "색인 교체 중이거나 잠금이 남아 있음. status로 확인 (doc '{doc_id}': {reason})"
+    )]
+    WriteBlocked { doc_id: String, reason: String },
 }
 
 impl PipelineError {
@@ -72,15 +77,24 @@ impl PipelineError {
     }
 }
 
+const TRUNCATION_SUFFIX: &str = "...(truncated)";
+
 /// Truncates `text` to at most `max_bytes` along a valid UTF-8 scalar boundary.
 pub fn truncate_utf8_preview(text: &str, max_bytes: usize) -> String {
     let trimmed = text.trim();
     if trimmed.len() <= max_bytes {
         return trimmed.to_string();
     }
-    let mut end = max_bytes;
+    if max_bytes <= TRUNCATION_SUFFIX.len() {
+        let mut end = max_bytes;
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        return trimmed[..end].to_string();
+    }
+    let mut end = max_bytes - TRUNCATION_SUFFIX.len();
     while end > 0 && !trimmed.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}...(truncated)", &trimmed[..end])
+    format!("{}{TRUNCATION_SUFFIX}", &trimmed[..end])
 }

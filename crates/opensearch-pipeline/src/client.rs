@@ -10,7 +10,8 @@ use serde_json::json;
 use tokio::sync::watch;
 
 use crate::bulk::{
-    build_ndjson_payload, extract_retryable_failures, is_retryable_status, BulkBatchOutcome,
+    build_delete_ndjson_payload, build_ndjson_payload, extract_delete_failures,
+    extract_retryable_failures, is_retryable_status, wait_for_cancel, BulkBatchOutcome,
     BulkDocEntry, BulkResponseBody,
 };
 use crate::config::{AuthConfig, IndexName, OpenSearchConfig, MAX_BULK_RETRIES};
@@ -48,6 +49,19 @@ pub struct ClusterHealth {
     pub cluster_name: String,
     pub status: String,
     pub number_of_nodes: u32,
+}
+
+/// Summary of an index's settings relevant to write lifecycle checks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexSettingsSummary {
+    pub write_blocked: bool,
+    pub refresh_interval: String,
+}
+
+#[derive(Deserialize)]
+struct ShardsMeta {
+    #[serde(default)]
+    failed: u64,
 }
 
 /// Reusable async OpenSearch HTTP client wrapping a pooled `reqwest::Client`.
@@ -172,23 +186,160 @@ impl OpenSearchClient {
     }
 
     /// Triggers an explicit index refresh (`POST /{index}/_refresh`) making bulk docs searchable.
+    ///
+    /// Fails if `_shards.failed > 0` even when HTTP status is `200`.
     pub async fn refresh_index(&self, index: &IndexName) -> Result<(), PipelineError> {
-        let _: serde_json::Value = self
+        #[derive(Deserialize)]
+        struct RefreshResp {
+            #[serde(rename = "_shards")]
+            shards: Option<ShardsMeta>,
+        }
+        let resp: RefreshResp = self
             .send_json(Method::POST, &format!("/{index}/_refresh"), None::<&()>)
             .await?;
+        if let Some(shards) = resp.shards {
+            if shards.failed > 0 {
+                return Err(PipelineError::upstream(
+                    502,
+                    &format!("_refresh on '{index}' reported {} failed shard(s)", shards.failed),
+                ));
+            }
+        }
         Ok(())
     }
 
     /// Returns indexed document count (`GET /{index}/_count`).
+    ///
+    /// Fails if `_shards.failed > 0` even when HTTP status is `200`.
     pub async fn count(&self, index: &IndexName) -> Result<u64, PipelineError> {
         #[derive(Deserialize)]
         struct CountResp {
             count: u64,
+            #[serde(rename = "_shards")]
+            shards: Option<ShardsMeta>,
         }
         let resp: CountResp = self
             .send_json(Method::GET, &format!("/{index}/_count"), None::<&()>)
             .await?;
+        if let Some(shards) = resp.shards {
+            if shards.failed > 0 {
+                return Err(PipelineError::upstream(
+                    502,
+                    &format!("_count on '{index}' reported {} failed shard(s)", shards.failed),
+                ));
+            }
+        }
         Ok(resp.count)
+    }
+
+    /// Resolves an alias (`GET /_alias/{alias}`), returning sorted backing index names (`Vec::new()` on `404`).
+    pub async fn resolve_alias(&self, alias: &IndexName) -> Result<Vec<String>, PipelineError> {
+        let (status, bytes) = self
+            .send_bounded(self.request(Method::GET, &format!("/_alias/{alias}")))
+            .await?;
+        if status == StatusCode::NOT_FOUND {
+            return Ok(Vec::new());
+        }
+        if !status.is_success() {
+            return Err(PipelineError::upstream(
+                status.as_u16(),
+                &String::from_utf8_lossy(&bytes),
+            ));
+        }
+        let map: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&bytes).map_err(PipelineError::from)?;
+        let mut names: Vec<String> = map.into_iter().map(|(k, _)| k).collect();
+        names.sort();
+        Ok(names)
+    }
+
+    /// Returns sorted alias names attached to a concrete index (`GET /{index}/_alias`).
+    pub async fn get_index_aliases(&self, index: &IndexName) -> Result<Vec<String>, PipelineError> {
+        let (status, bytes) = self
+            .send_bounded(self.request(Method::GET, &format!("/{index}/_alias")))
+            .await?;
+        if status == StatusCode::NOT_FOUND {
+            return Ok(Vec::new());
+        }
+        if !status.is_success() {
+            return Err(PipelineError::upstream(
+                status.as_u16(),
+                &String::from_utf8_lossy(&bytes),
+            ));
+        }
+        let map: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&bytes).map_err(PipelineError::from)?;
+        let mut aliases = Vec::new();
+        if let Some(obj) = map
+            .get(index.as_str())
+            .and_then(|v| v.get("aliases"))
+            .and_then(|v| v.as_object())
+        {
+            aliases.extend(obj.keys().cloned());
+        }
+        aliases.sort();
+        Ok(aliases)
+    }
+
+    /// Adds an alias pointing to `index` (`POST /_aliases`).
+    pub async fn add_alias(
+        &self,
+        alias: &IndexName,
+        index: &IndexName,
+    ) -> Result<(), PipelineError> {
+        #[derive(Deserialize)]
+        struct AliasesResp {
+            #[serde(default)]
+            acknowledged: bool,
+        }
+        let body = json!({
+            "actions": [
+                { "add": { "index": index.as_str(), "alias": alias.as_str() } }
+            ]
+        });
+        let resp: AliasesResp = self
+            .send_json(Method::POST, "/_aliases", Some(&body))
+            .await?;
+        if !resp.acknowledged {
+            return Err(PipelineError::upstream(
+                502,
+                &format!("add alias '{alias}' -> '{index}' was not acknowledged"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reads `index.blocks.write` and `index.refresh_interval` (`GET /{index}/_settings`).
+    pub async fn get_index_settings_summary(
+        &self,
+        index: &IndexName,
+    ) -> Result<IndexSettingsSummary, PipelineError> {
+        let resp: serde_json::Value = self
+            .send_json(Method::GET, &format!("/{index}/_settings"), None::<&()>)
+            .await?;
+        let idx_settings = resp
+            .get(index.as_str())
+            .and_then(|v| v.get("settings"))
+            .and_then(|v| v.get("index"));
+
+        let write_blocked = match idx_settings
+            .and_then(|v| v.get("blocks"))
+            .and_then(|v| v.get("write"))
+        {
+            Some(serde_json::Value::Bool(b)) => *b,
+            Some(serde_json::Value::String(s)) => s.eq_ignore_ascii_case("true"),
+            _ => false,
+        };
+        let refresh_interval = idx_settings
+            .and_then(|v| v.get("refresh_interval"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("1s")
+            .to_string();
+
+        Ok(IndexSettingsSummary {
+            write_blocked,
+            refresh_interval,
+        })
     }
 
     /// Runs OpenSearch `_analyze` using the specified index analyzer (`scientific_paper_analyzer`).
@@ -212,8 +363,23 @@ impl OpenSearchClient {
         index: &IndexName,
         payload: Vec<u8>,
     ) -> Result<BulkResponseBody, PipelineError> {
+        self.send_bulk_ndjson_with_query(index, payload, false).await
+    }
+
+    /// Sends one raw NDJSON `_bulk` payload, optionally enforcing `?require_alias=true`.
+    pub async fn send_bulk_ndjson_with_query(
+        &self,
+        target: &IndexName,
+        payload: Vec<u8>,
+        require_alias: bool,
+    ) -> Result<BulkResponseBody, PipelineError> {
+        let path = if require_alias {
+            format!("/{target}/_bulk?require_alias=true")
+        } else {
+            format!("/{target}/_bulk")
+        };
         let req = self
-            .request(Method::POST, &format!("/{index}/_bulk"))
+            .request(Method::POST, &path)
             .header(CONTENT_TYPE, "application/x-ndjson")
             .body(payload);
         let (status, bytes) = self.send_bounded(req).await?;
@@ -235,8 +401,15 @@ impl OpenSearchClient {
         max_retries: u32,
         initial_backoff_ms: u64,
     ) -> Result<BulkBatchOutcome, PipelineError> {
-        self.send_bulk_with_retry_cancel(index, entries, max_retries, initial_backoff_ms, None)
-            .await
+        self.send_bulk_with_retry_cancel_opts(
+            index,
+            entries,
+            false,
+            max_retries,
+            initial_backoff_ms,
+            None,
+        )
+        .await
     }
 
     /// Cancellation-aware variant of [`send_bulk_with_retry`](Self::send_bulk_with_retry).
@@ -244,6 +417,27 @@ impl OpenSearchClient {
         &self,
         index: &IndexName,
         entries: Vec<BulkDocEntry>,
+        max_retries: u32,
+        initial_backoff_ms: u64,
+        cancel_rx: Option<watch::Receiver<bool>>,
+    ) -> Result<BulkBatchOutcome, PipelineError> {
+        self.send_bulk_with_retry_cancel_opts(
+            index,
+            entries,
+            false,
+            max_retries,
+            initial_backoff_ms,
+            cancel_rx,
+        )
+        .await
+    }
+
+    /// Cancellation-aware `_bulk` index call with optional `?require_alias=true`.
+    pub async fn send_bulk_with_retry_cancel_opts(
+        &self,
+        target: &IndexName,
+        entries: Vec<BulkDocEntry>,
+        require_alias: bool,
         max_retries: u32,
         initial_backoff_ms: u64,
         mut cancel_rx: Option<watch::Receiver<bool>>,
@@ -268,7 +462,10 @@ impl OpenSearchClient {
             }
 
             let payload = build_ndjson_payload(&pending)?;
-            match self.send_bulk_ndjson(index, payload).await {
+            match self
+                .send_bulk_ndjson_with_query(target, payload, require_alias)
+                .await
+            {
                 Ok(bulk_resp) => {
                     let extracted = extract_retryable_failures(&pending, &bulk_resp)?;
                     outcome.created_docs += extracted.created_docs;
@@ -286,6 +483,18 @@ impl OpenSearchClient {
                     }
                     outcome.retried_docs += extracted.retry_entries.len();
                     pending = extracted.retry_entries;
+                }
+                Err(PipelineError::UpstreamStatus {
+                    status: 403,
+                    body_preview,
+                }) => {
+                    return Err(PipelineError::WriteBlocked {
+                        doc_id: pending
+                            .first()
+                            .map(|e| e.id.clone())
+                            .unwrap_or_default(),
+                        reason: body_preview,
+                    });
                 }
                 Err(PipelineError::UpstreamStatus {
                     status,
@@ -315,9 +524,116 @@ impl OpenSearchClient {
             let delay_ms = equal_jitter_backoff_ms(attempt, initial_backoff_ms);
             if let Some(rx) = cancel_rx.as_mut() {
                 tokio::select! {
-                    _ = rx.changed() => {
+                    () = wait_for_cancel(rx) => {
                         return Err(PipelineError::Cancelled(
                             "bulk retry sleep interrupted by shutdown signal".into(),
+                        ));
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                }
+            } else {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+        }
+
+        unreachable!("loop returns on success, exhaustion, cancellation, or non-retryable error")
+    }
+
+    /// Cancellation-aware `_bulk` delete call with optional `?require_alias=true`.
+    ///
+    /// Counts `result == "not_found"` `404` responses as `not_found_docs`; fails on missing index/alias `404`
+    /// and fails immediately without retry on `403` write blocks.
+    pub async fn send_bulk_delete_with_retry_cancel(
+        &self,
+        target: &IndexName,
+        ids: Vec<String>,
+        require_alias: bool,
+        max_retries: u32,
+        initial_backoff_ms: u64,
+        mut cancel_rx: Option<watch::Receiver<bool>>,
+    ) -> Result<BulkBatchOutcome, PipelineError> {
+        if ids.is_empty() {
+            return Ok(BulkBatchOutcome::default());
+        }
+        if max_retries > MAX_BULK_RETRIES {
+            return Err(PipelineError::Config(format!(
+                "max_retries must be <= {MAX_BULK_RETRIES}"
+            )));
+        }
+
+        let mut pending = ids;
+        let mut outcome = BulkBatchOutcome::default();
+
+        for attempt in 0..=max_retries {
+            if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                return Err(PipelineError::Cancelled(
+                    "bulk delete retry aborted before request due to shutdown signal".into(),
+                ));
+            }
+
+            let payload = build_delete_ndjson_payload(&pending)?;
+            match self
+                .send_bulk_ndjson_with_query(target, payload, require_alias)
+                .await
+            {
+                Ok(bulk_resp) => {
+                    let extracted = extract_delete_failures(&pending, &bulk_resp)?;
+                    outcome.deleted_docs += extracted.deleted_docs;
+                    outcome.not_found_docs += extracted.not_found_docs;
+                    if extracted.retry_ids.is_empty() {
+                        return Ok(outcome);
+                    }
+                    if attempt == max_retries {
+                        return Err(PipelineError::BulkPartialFailure {
+                            failed_docs: extracted.retry_ids.len(),
+                            first_doc_id: extracted.first_doc_id,
+                            first_status: extracted.first_status,
+                            first_reason: extracted.first_reason,
+                        });
+                    }
+                    outcome.retried_docs += extracted.retry_ids.len();
+                    pending = extracted.retry_ids;
+                }
+                Err(PipelineError::UpstreamStatus {
+                    status: 403,
+                    body_preview,
+                }) => {
+                    return Err(PipelineError::WriteBlocked {
+                        doc_id: pending.first().cloned().unwrap_or_default(),
+                        reason: body_preview,
+                    });
+                }
+                Err(PipelineError::UpstreamStatus {
+                    status,
+                    body_preview,
+                }) if is_retryable_status(status) && attempt < max_retries => {
+                    tracing::warn!(
+                        attempt,
+                        status,
+                        docs = pending.len(),
+                        preview = %body_preview,
+                        "Transient HTTP status during _bulk delete; backing off"
+                    );
+                    outcome.retried_docs += pending.len();
+                }
+                Err(PipelineError::Http(msg)) if attempt < max_retries => {
+                    tracing::warn!(
+                        attempt,
+                        docs = pending.len(),
+                        error = %msg,
+                        "Transient transport error during _bulk delete; backing off"
+                    );
+                    outcome.retried_docs += pending.len();
+                }
+                Err(err) => return Err(err),
+            }
+
+            let delay_ms = equal_jitter_backoff_ms(attempt, initial_backoff_ms);
+            if let Some(rx) = cancel_rx.as_mut() {
+                tokio::select! {
+                    () = wait_for_cancel(rx) => {
+                        return Err(PipelineError::Cancelled(
+                            "bulk delete retry sleep interrupted by shutdown signal".into(),
                         ));
                     }
                     _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}

@@ -4,9 +4,13 @@ use opensearch_pipeline::bulk::{ingest_jsonl_file, BulkDocEntry, BulkIngestStats
 use opensearch_pipeline::client::{documents_to_bulk_entries, OpenSearchClient};
 use opensearch_pipeline::config::{BulkIngestConfig, IndexName, OpenSearchConfig};
 use opensearch_pipeline::error::PipelineError;
+use opensearch_pipeline::lifecycle::{
+    alias_status, delete_ids_from_alias, init_alias_from_file, upsert_jsonl_to_alias,
+};
 use opensearch_pipeline::model::PaperDocument;
 use opensearch_pipeline::query::{MultiMatchType, ScientificSearchRequest};
 use test_support::fixtures::REAL_ARXIV_PAPERS;
+use tokio::sync::watch;
 
 async fn with_isolated_index<F, Fut>(test_fn: F)
 where
@@ -228,4 +232,154 @@ async fn live_bulk_ingest_search_filter_explain_and_strict_mapping() {
         assert_eq!(client.count(&index).await.unwrap(), 10);
     })
     .await;
+}
+
+#[tokio::test]
+#[ignore = "requires a running local OpenSearch 3.10.1 instance (deploy/opensearch-local/compose.yaml)"]
+async fn live_alias_lifecycle_init_upsert_delete_and_status() {
+    let cfg = OpenSearchConfig::from_env().expect("valid OpenSearchConfig from env");
+    let client = OpenSearchClient::new(cfg).expect("create OpenSearchClient");
+    let alias = IndexName::try_new(format!("papers-test-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]))
+        .expect("valid ephemeral alias name");
+
+    let init_path = std::env::temp_dir().join(format!(
+        "live_init_{}.jsonl",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let upsert_path = std::env::temp_dir().join(format!(
+        "live_upsert_{}.jsonl",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let delete_path = std::env::temp_dir().join(format!(
+        "live_delete_{}.txt",
+        uuid::Uuid::new_v4().simple()
+    ));
+
+    let init_jsonl = format!(
+        "{}\n{}\n",
+        serde_json::json!({
+            "arxiv_id": "0704.0001",
+            "categories": ["hep-ph"],
+            "title": REAL_ARXIV_PAPERS[0].0,
+            "content": REAL_ARXIV_PAPERS[0].1
+        }),
+        serde_json::json!({
+            "arxiv_id": "0704.0002",
+            "categories": ["math.CO", "cs.CG"],
+            "title": REAL_ARXIV_PAPERS[1].0,
+            "content": REAL_ARXIV_PAPERS[1].1
+        })
+    );
+    let upsert_jsonl = format!(
+        "{}\n{}\n",
+        serde_json::json!({
+            "arxiv_id": "0704.0002",
+            "categories": ["math.CO", "cs.CG"],
+            "title": REAL_ARXIV_PAPERS[1].0,
+            "content": REAL_ARXIV_PAPERS[2].1
+        }),
+        serde_json::json!({
+            "arxiv_id": "0704.0007",
+            "categories": ["quant-ph"],
+            "title": REAL_ARXIV_PAPERS[2].0,
+            "content": REAL_ARXIV_PAPERS[2].1
+        })
+    );
+    std::fs::write(&init_path, init_jsonl).unwrap();
+    std::fs::write(&upsert_path, upsert_jsonl).unwrap();
+    std::fs::write(&delete_path, "0704.0001\n0704.9999\n").unwrap();
+
+    let created_index = std::sync::Arc::new(tokio::sync::Mutex::new(None::<IndexName>));
+    let created_index_task = created_index.clone();
+    let client_task = client.clone();
+    let alias_task = alias.clone();
+    let init_path_task = init_path.clone();
+    let upsert_path_task = upsert_path.clone();
+    let delete_path_task = delete_path.clone();
+
+    let join_res = tokio::spawn(async move {
+        let (_, rx) = watch::channel(false);
+        let init_res = init_alias_from_file(
+            &client_task,
+            &alias_task,
+            &init_path_task,
+            1,
+            0,
+            &BulkIngestConfig::default(),
+            rx,
+        )
+        .await
+        .expect("init alias succeeds");
+        *created_index_task.lock().await = Some(IndexName::try_new(&init_res.index).unwrap());
+        assert_eq!(init_res.stats.total_docs, 2);
+        assert_eq!(init_res.stats.verified_count, Some(2));
+
+        let (_, rx) = watch::channel(false);
+        let upsert_res = upsert_jsonl_to_alias(
+            &client_task,
+            &alias_task,
+            &upsert_path_task,
+            &BulkIngestConfig::default(),
+            rx,
+        )
+        .await
+        .expect("upsert succeeds");
+        assert_eq!(upsert_res.created_docs, 1);
+        assert_eq!(upsert_res.updated_docs, 1);
+
+        let (_, rx) = watch::channel(false);
+        let del_res = delete_ids_from_alias(
+            &client_task,
+            &alias_task,
+            &delete_path_task,
+            &BulkIngestConfig::default(),
+            rx,
+        )
+        .await
+        .expect("delete succeeds");
+        assert_eq!(del_res.deleted_docs, 1);
+        assert_eq!(del_res.not_found_docs, 1);
+
+        let status = alias_status(&client_task, &alias_task)
+            .await
+            .expect("status succeeds");
+        assert_eq!(status.index, init_res.index);
+        assert_eq!(status.doc_count, 2);
+        assert!(!status.write_blocked);
+        assert_eq!(status.refresh_interval, "1s");
+
+        let hits = client_task
+            .search_bm25(
+                &alias_task,
+                &ScientificSearchRequest::try_new(
+                    "polymer",
+                    Some(10),
+                    vec![],
+                    MultiMatchType::MostFields,
+                    false,
+                )
+                .unwrap(),
+            )
+            .await
+            .expect("search via alias succeeds");
+        let hit_ids: Vec<&str> = hits.hits.iter().map(|h| h.arxiv_id.as_str()).collect();
+        assert!(hit_ids.contains(&"0704.0002"), "updated doc missing: {hit_ids:?}");
+        assert!(hit_ids.contains(&"0704.0007"), "added doc missing: {hit_ids:?}");
+        assert!(!hit_ids.contains(&"0704.0001"), "deleted doc still present: {hit_ids:?}");
+    })
+    .await;
+
+    let _ = std::fs::remove_file(&init_path);
+    let _ = std::fs::remove_file(&upsert_path);
+    let _ = std::fs::remove_file(&delete_path);
+    if let Some(idx) = created_index.lock().await.clone() {
+        let _ = client.delete_index(&idx).await;
+    }
+
+    if let Err(join_err) = join_res {
+        if join_err.is_panic() {
+            std::panic::resume_unwind(join_err.into_panic());
+        }
+        panic!("live alias lifecycle test task failed: {join_err}");
+    }
 }

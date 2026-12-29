@@ -16,6 +16,9 @@ use crate::config::{BulkIngestConfig, IndexName, MAX_BULK_BATCH_BYTES};
 use crate::error::{truncate_utf8_preview, PipelineError, MAX_UPSTREAM_BODY_PREVIEW_BYTES};
 use crate::model::{PaperDocument, RawArxivJsonlLine, MAX_JSONL_LINE_BYTES};
 
+const REFRESH_RESTORE_MAX_ATTEMPTS: u32 = 3;
+const REFRESH_RESTORE_RETRY_DELAY_MS: u64 = 50;
+
 /// Single pre-serialized document ready for OpenSearch `_bulk` NDJSON framing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BulkDocEntry {
@@ -42,6 +45,38 @@ struct BulkActionWrapper<'a> {
 #[derive(Serialize)]
 struct BulkIndexMeta<'a> {
     _id: &'a str,
+}
+
+#[derive(Serialize)]
+struct BulkDeleteWrapper<'a> {
+    delete: BulkIndexMeta<'a>,
+}
+
+/// Serializes document IDs into OpenSearch delete NDJSON (`{"delete":{"_id":"..."}}\n`),
+/// enforcing the `5 MiB` batch ceiling.
+pub fn build_delete_ndjson_payload(ids: &[String]) -> Result<Vec<u8>, PipelineError> {
+    let estimated_bytes: usize = ids.iter().map(|id| id.len() + 28).sum();
+    let mut buf = Vec::with_capacity(estimated_bytes);
+
+    for id in ids {
+        if id.contains('\n') || id.contains('\r') {
+            return Err(PipelineError::Validation(
+                "bulk delete _id must not contain CR/LF".into(),
+            ));
+        }
+        let meta = BulkDeleteWrapper {
+            delete: BulkIndexMeta { _id: id },
+        };
+        serde_json::to_writer(&mut buf, &meta)?;
+        buf.push(b'\n');
+        if buf.len() > MAX_BULK_BATCH_BYTES {
+            return Err(PipelineError::Validation(format!(
+                "_bulk delete payload exceeds maximum size ({MAX_BULK_BATCH_BYTES} bytes)"
+            )));
+        }
+    }
+
+    Ok(buf)
 }
 
 /// Serializes entries into OpenSearch NDJSON (`{"index":{"_id":"..."}}\n<source>\n`),
@@ -106,13 +141,17 @@ pub struct BulkItemResult {
 pub struct BulkBatchOutcome {
     pub created_docs: usize,
     pub updated_docs: usize,
+    pub deleted_docs: usize,
+    pub not_found_docs: usize,
     pub retried_docs: usize,
 }
 
 impl BulkBatchOutcome {
-    fn add_assign(&mut self, other: Self) {
+    pub(crate) fn add_assign(&mut self, other: Self) {
         self.created_docs += other.created_docs;
         self.updated_docs += other.updated_docs;
+        self.deleted_docs += other.deleted_docs;
+        self.not_found_docs += other.not_found_docs;
         self.retried_docs += other.retried_docs;
     }
 }
@@ -136,14 +175,26 @@ pub struct RetryExtraction {
     pub first_reason: String,
 }
 
+/// Extracted outcome counters and retryable IDs from a `_bulk` delete response.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DeleteRetryExtraction {
+    pub retry_ids: Vec<String>,
+    pub deleted_docs: usize,
+    pub not_found_docs: usize,
+    pub first_doc_id: String,
+    pub first_status: u16,
+    pub first_reason: String,
+}
+
 /// Returns true for transient HTTP/OpenSearch bulk status codes safe to retry with backoff.
 pub fn is_retryable_status(status: u16) -> bool {
     matches!(status, 429 | 502 | 503 | 504)
 }
 
-/// Inspects an OpenSearch `_bulk` response 1:1 against the submitted batch.
+/// Inspects an OpenSearch `_bulk` index response 1:1 against the submitted batch.
 ///
 /// - `2xx` items succeed.
+/// - `403` items (e.g. write block) fail immediately with [`PipelineError::WriteBlocked`] (never retried).
 /// - `429` / `502` / `503` / `504` items are collected into `retry_entries` so only failed docs are retried.
 /// - Any non-retryable failure (e.g. `400 mapper_parsing_exception`) returns [`PipelineError::BulkPartialFailure`].
 pub fn extract_retryable_failures(
@@ -202,6 +253,10 @@ pub fn extract_retryable_failures(
             .unwrap_or_else(|| format!("HTTP status {}", result.status));
         let reason = truncate_utf8_preview(&raw_reason, MAX_UPSTREAM_BODY_PREVIEW_BYTES);
 
+        if result.status == 403 {
+            return Err(PipelineError::WriteBlocked { doc_id, reason });
+        }
+
         if is_retryable_status(result.status) {
             if first_retry_status == 0 {
                 first_retry_doc_id = doc_id;
@@ -232,6 +287,101 @@ pub fn extract_retryable_failures(
         retry_entries,
         created_docs,
         updated_docs,
+        first_doc_id: first_retry_doc_id,
+        first_status: first_retry_status,
+        first_reason: first_retry_reason,
+    })
+}
+
+/// Inspects an OpenSearch `_bulk` delete response 1:1 against submitted IDs.
+///
+/// - Only `404` with `result == "not_found"` counts as `not_found_docs`; missing index/alias `404` fails.
+/// - `403` fails immediately with [`PipelineError::WriteBlocked`] (never retried).
+pub(crate) fn extract_delete_failures(
+    ids: &[String],
+    resp: &BulkResponseBody,
+) -> Result<DeleteRetryExtraction, PipelineError> {
+    if resp.items.len() != ids.len() {
+        return Err(PipelineError::upstream(
+            502,
+            &format!(
+                "bulk delete response items length {} does not match submitted batch length {}",
+                resp.items.len(),
+                ids.len()
+            ),
+        ));
+    }
+
+    let mut retry_ids = Vec::new();
+    let mut deleted_docs = 0usize;
+    let mut not_found_docs = 0usize;
+    let mut first_retry_doc_id = String::new();
+    let mut first_retry_status = 0u16;
+    let mut first_retry_reason = String::new();
+    let mut non_retryable_count = 0usize;
+    let mut first_fatal_doc_id = String::new();
+    let mut first_fatal_status = 0u16;
+    let mut first_fatal_reason = String::new();
+
+    for (idx, item_map) in resp.items.iter().enumerate() {
+        let Some(result) = item_map.values().next() else {
+            return Err(PipelineError::upstream(
+                502,
+                "bulk delete response item missing action result object",
+            ));
+        };
+
+        if (200..300).contains(&result.status) && result.result.as_deref() != Some("not_found") {
+            deleted_docs += 1;
+            continue;
+        }
+        if result.status == 404 && result.result.as_deref() == Some("not_found") {
+            not_found_docs += 1;
+            continue;
+        }
+
+        let doc_id = result._id.clone().unwrap_or_else(|| ids[idx].clone());
+        let raw_reason = result
+            .error
+            .as_ref()
+            .and_then(|e| e.reason.clone().or_else(|| e.error_type.clone()))
+            .unwrap_or_else(|| format!("HTTP status {}", result.status));
+        let reason = truncate_utf8_preview(&raw_reason, MAX_UPSTREAM_BODY_PREVIEW_BYTES);
+
+        if result.status == 403 {
+            return Err(PipelineError::WriteBlocked { doc_id, reason });
+        }
+
+        if is_retryable_status(result.status) {
+            if first_retry_status == 0 {
+                first_retry_doc_id = doc_id;
+                first_retry_status = result.status;
+                first_retry_reason = reason;
+            }
+            retry_ids.push(ids[idx].clone());
+        } else {
+            non_retryable_count += 1;
+            if first_fatal_status == 0 {
+                first_fatal_doc_id = doc_id;
+                first_fatal_status = result.status;
+                first_fatal_reason = reason;
+            }
+        }
+    }
+
+    if non_retryable_count > 0 {
+        return Err(PipelineError::BulkPartialFailure {
+            failed_docs: non_retryable_count,
+            first_doc_id: first_fatal_doc_id,
+            first_status: first_fatal_status,
+            first_reason: first_fatal_reason,
+        });
+    }
+
+    Ok(DeleteRetryExtraction {
+        retry_ids,
+        deleted_docs,
+        not_found_docs,
         first_doc_id: first_retry_doc_id,
         first_status: first_retry_status,
         first_reason: first_retry_reason,
@@ -273,6 +423,33 @@ impl RefreshRestoreGuard {
     }
 }
 
+async fn restore_refresh_interval_with_retry(
+    client: &OpenSearchClient,
+    index: &IndexName,
+) -> Result<(), PipelineError> {
+    let mut last_err = None;
+    for attempt in 1..=REFRESH_RESTORE_MAX_ATTEMPTS {
+        match client.set_refresh_interval(index, "1s").await {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < REFRESH_RESTORE_MAX_ATTEMPTS {
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        REFRESH_RESTORE_RETRY_DELAY_MS * u64::from(attempt),
+                    ))
+                    .await;
+                }
+            }
+        }
+    }
+    let detail = last_err
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| "unknown error".into());
+    Err(PipelineError::Http(format!(
+        "failed to restore refresh_interval='1s' on index '{index}' after {REFRESH_RESTORE_MAX_ATTEMPTS} attempts ({detail}); recover manually via: PUT /{index}/_settings {{\"index\":{{\"refresh_interval\":\"1s\"}}}}"
+    )))
+}
+
 impl Drop for RefreshRestoreGuard {
     fn drop(&mut self) {
         if !self.armed {
@@ -282,7 +459,7 @@ impl Drop for RefreshRestoreGuard {
             let client = self.client.clone();
             let index = self.index.clone();
             handle.spawn(async move {
-                if let Err(err) = client.set_refresh_interval(&index, "1s").await {
+                if let Err(err) = restore_refresh_interval_with_retry(&client, &index).await {
                     tracing::warn!(
                         error = %err,
                         index = %index,
@@ -333,7 +510,7 @@ pub async fn ingest_jsonl_file_with_cancel(
     let mut refresh_guard = if cfg.disable_refresh_during_ingest {
         let mut guard = RefreshRestoreGuard::new(client.clone(), index.clone());
         if let Err(err) = client.set_refresh_interval(index, "-1").await {
-            match client.set_refresh_interval(index, "1s").await {
+            match restore_refresh_interval_with_retry(client, index).await {
                 Ok(()) => guard.disarm(),
                 Err(restore_err) => {
                     tracing::warn!(
@@ -350,10 +527,10 @@ pub async fn ingest_jsonl_file_with_cancel(
         None
     };
 
-    let ingest_res = ingest_batches_inner(client, index, path_ref, cfg, cancel_rx).await;
+    let ingest_res = ingest_batches_inner(client, index, path_ref, cfg, false, cancel_rx).await;
 
     if let Some(guard) = refresh_guard.as_mut() {
-        match client.set_refresh_interval(index, "1s").await {
+        match restore_refresh_interval_with_retry(client, index).await {
             Ok(()) => guard.disarm(),
             Err(restore_err) => {
                 if ingest_res.is_ok() {
@@ -411,11 +588,12 @@ pub async fn ingest_jsonl_file_with_cancel(
     })
 }
 
-async fn ingest_batches_inner(
+pub(crate) async fn ingest_batches_inner(
     client: &OpenSearchClient,
     index: &IndexName,
     path_ref: &Path,
     cfg: &BulkIngestConfig,
+    require_alias: bool,
     mut cancel_rx: watch::Receiver<bool>,
 ) -> Result<(usize, usize, BulkBatchOutcome), PipelineError> {
     let file = File::open(path_ref).await?;
@@ -512,11 +690,15 @@ async fn ingest_batches_inner(
             let batch = std::mem::replace(&mut pending_batch, Vec::with_capacity(cfg.batch_docs));
             pending_bytes = 0;
             batches += 1;
+            let target = BulkDispatchTarget {
+                client: client.clone(),
+                index: index.clone(),
+                require_alias,
+            };
             if let Err(err) = spawn_bulk_batch(
                 &sem,
                 &mut join_set,
-                client.clone(),
-                index.clone(),
+                target,
                 batch,
                 cfg,
                 &mut cancel_rx,
@@ -544,11 +726,15 @@ async fn ingest_batches_inner(
             ));
         } else {
             batches += 1;
+            let target = BulkDispatchTarget {
+                client: client.clone(),
+                index: index.clone(),
+                require_alias,
+            };
             if let Err(err) = spawn_bulk_batch(
                 &sem,
                 &mut join_set,
-                client.clone(),
-                index.clone(),
+                target,
                 pending_batch,
                 cfg,
                 &mut cancel_rx,
@@ -579,11 +765,27 @@ async fn ingest_batches_inner(
     Ok((total_docs, batches, outcome))
 }
 
+pub(crate) async fn wait_for_cancel(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+struct BulkDispatchTarget {
+    client: OpenSearchClient,
+    index: IndexName,
+    require_alias: bool,
+}
+
 async fn spawn_bulk_batch(
     sem: &Arc<Semaphore>,
     join_set: &mut JoinSet<Result<BulkBatchOutcome, PipelineError>>,
-    client: OpenSearchClient,
-    index: IndexName,
+    target: BulkDispatchTarget,
     batch: Vec<BulkDocEntry>,
     cfg: &BulkIngestConfig,
     cancel_rx: &mut watch::Receiver<bool>,
@@ -595,7 +797,7 @@ async fn spawn_bulk_batch(
     }
 
     let permit = tokio::select! {
-        _ = cancel_rx.changed() => {
+        () = wait_for_cancel(cancel_rx) => {
             return Err(PipelineError::Cancelled(
                 "ingestion cancelled while waiting for bulk concurrency permit".into(),
             ));
@@ -611,10 +813,12 @@ async fn spawn_bulk_batch(
 
     join_set.spawn(async move {
         let _permit = permit;
-        client
-            .send_bulk_with_retry_cancel(
-                &index,
+        target
+            .client
+            .send_bulk_with_retry_cancel_opts(
+                &target.index,
                 batch,
+                target.require_alias,
                 max_retries,
                 initial_backoff_ms,
                 Some(task_cancel_rx),

@@ -357,7 +357,7 @@ fn query_dsl_explain_ndjson_and_error_truncation_behave_as_specified() {
     let long_ko = "가나다라마".repeat(60);
     let preview = truncate_utf8_preview(&long_ko, 32);
     assert!(preview.ends_with("...(truncated)"));
-    assert!(preview.len() <= 32 + "...(truncated)".len());
+    assert!(preview.len() <= 32);
 
     let ok_entry = BulkDocEntry {
         id: "0704.0001".into(),
