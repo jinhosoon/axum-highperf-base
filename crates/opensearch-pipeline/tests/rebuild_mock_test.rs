@@ -1,3 +1,5 @@
+mod common;
+
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -9,7 +11,6 @@ use axum::response::IntoResponse;
 use axum::routing::{get, head, post, put};
 use axum::{Json, Router};
 use opensearch_pipeline::cli::{run_from_args, CliCommand};
-use opensearch_pipeline::client::OpenSearchClient;
 use opensearch_pipeline::config::{BulkIngestConfig, IndexName, OpenSearchConfig};
 use opensearch_pipeline::error::PipelineError;
 use opensearch_pipeline::lifecycle::{
@@ -17,7 +18,8 @@ use opensearch_pipeline::lifecycle::{
     upsert_jsonl_to_alias,
 };
 use serde_json::{json, Value};
-use test_support::fixtures::REAL_ARXIV_PAPERS;
+use test_support::fixtures::fixture_paper_lines;
+use test_support::temp::TempFile;
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex, Notify};
 
@@ -554,30 +556,12 @@ async fn handle_bulk(
         .into_response()
 }
 
-fn make_client(addr: SocketAddr, timeout_ms: u64) -> OpenSearchClient {
-    let cfg = OpenSearchConfig::new_insecure_http(format!("http://{addr}"))
-        .unwrap()
-        .with_request_timeout(Duration::from_millis(timeout_ms))
-        .unwrap();
-    OpenSearchClient::new(cfg).unwrap()
+fn make_client(addr: SocketAddr, timeout_ms: u64) -> opensearch_pipeline::client::OpenSearchClient {
+    common::make_client(addr, Some(timeout_ms))
 }
 
-fn write_one_paper() -> std::path::PathBuf {
-    let path = std::env::temp_dir().join(format!("pr42_one_{}.jsonl", uuid::Uuid::new_v4().simple()));
-    std::fs::write(
-        &path,
-        format!(
-            "{}\n",
-            json!({
-                "arxiv_id": "0704.0001",
-                "categories": ["hep-ph"],
-                "title": REAL_ARXIV_PAPERS[0].0,
-                "content": REAL_ARXIV_PAPERS[0].1
-            })
-        ),
-    )
-    .unwrap();
-    path
+fn write_one_paper() -> TempFile {
+    TempFile::from_lines("pr42_one", "jsonl", fixture_paper_lines(1, &["hep-ph"]))
 }
 
 #[tokio::test]
@@ -1038,8 +1022,6 @@ async fn commit1_security_403_init_guards_and_status_readonly_blocks() {
     assert!(msg.contains("status"));
     assert!(!msg.contains("DELETE"));
     h.abort();
-
-    let _ = std::fs::remove_file(&jsonl);
 }
 
 #[tokio::test]
@@ -1129,8 +1111,6 @@ async fn create_index_timeout_uncertain_empty_alias_and_post_swap_stats_failure_
     assert!(err_post.contains("new='papers-"), "{err_post}");
     assert!(err_post.contains("옛 색인을 지우기 전에 확인"), "{err_post}");
     h.abort();
-
-    let _ = std::fs::remove_file(&jsonl);
 }
 
 #[tokio::test]

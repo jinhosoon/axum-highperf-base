@@ -10,7 +10,8 @@ use opensearch_pipeline::lifecycle::{
 };
 use opensearch_pipeline::model::PaperDocument;
 use opensearch_pipeline::query::{MultiMatchType, ScientificSearchRequest};
-use test_support::fixtures::REAL_ARXIV_PAPERS;
+use test_support::fixtures::{paper_jsonl_line, REAL_ARXIV_PAPERS};
+use test_support::temp::TempFile;
 use tokio::sync::watch;
 
 async fn with_isolated_index<F, Fut>(test_fn: F)
@@ -195,22 +196,23 @@ async fn live_bulk_ingest_search_filter_explain_and_strict_mapping() {
             }
         ));
 
-        let tmp_path = std::env::temp_dir().join(format!(
-            "live_ingest_{}.jsonl",
-            uuid::Uuid::new_v4().simple()
-        ));
-        let mut jsonl = String::new();
-        for (i, doc) in docs.iter().enumerate() {
-            let line = serde_json::json!({
-                "arxiv_id": format!("file-{}", ids[i]),
-                "categories": categories_for_fixture[i],
-                "title": doc.title,
-                "content": doc.content
-            });
-            jsonl.push_str(&line.to_string());
-            jsonl.push('\n');
-        }
-        std::fs::write(&tmp_path, jsonl).unwrap();
+        let jsonl_lines: Vec<String> = docs
+            .iter()
+            .enumerate()
+            .map(|(i, doc)| {
+                let cats: Vec<&str> = categories_for_fixture[i]
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                paper_jsonl_line(
+                    &format!("file-{}", ids[i]),
+                    &cats,
+                    &doc.title,
+                    &doc.content,
+                )
+            })
+            .collect();
+        let tmp_path = TempFile::from_lines("live_ingest", "jsonl", jsonl_lines);
         let stats: BulkIngestStats =
             ingest_jsonl_file(&client, &index, &tmp_path, &BulkIngestConfig::default())
                 .await
@@ -225,7 +227,6 @@ async fn live_bulk_ingest_search_filter_explain_and_strict_mapping() {
             ingest_jsonl_file(&client, &index, &tmp_path, &BulkIngestConfig::default())
                 .await
                 .unwrap();
-        let _ = std::fs::remove_file(&tmp_path);
         assert_eq!(stats_again.total_docs, 5);
         assert_eq!(stats_again.created_docs, 0);
         assert_eq!(stats_again.updated_docs, 5);
@@ -243,60 +244,51 @@ async fn live_alias_lifecycle_init_upsert_delete_and_status() {
     let alias = IndexName::try_new(format!("papers-test-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]))
         .expect("valid ephemeral alias name");
 
-    let init_path = std::env::temp_dir().join(format!(
-        "live_init_{}.jsonl",
-        uuid::Uuid::new_v4().simple()
-    ));
-    let upsert_path = std::env::temp_dir().join(format!(
-        "live_upsert_{}.jsonl",
-        uuid::Uuid::new_v4().simple()
-    ));
-    let delete_path = std::env::temp_dir().join(format!(
-        "live_delete_{}.txt",
-        uuid::Uuid::new_v4().simple()
-    ));
-
-    let init_jsonl = format!(
-        "{}\n{}\n",
-        serde_json::json!({
-            "arxiv_id": "0704.0001",
-            "categories": ["hep-ph"],
-            "title": REAL_ARXIV_PAPERS[0].0,
-            "content": REAL_ARXIV_PAPERS[0].1
-        }),
-        serde_json::json!({
-            "arxiv_id": "0704.0002",
-            "categories": ["math.CO", "cs.CG"],
-            "title": REAL_ARXIV_PAPERS[1].0,
-            "content": REAL_ARXIV_PAPERS[1].1
-        })
+    let init_path = TempFile::from_lines(
+        "live_init",
+        "jsonl",
+        [
+            paper_jsonl_line(
+                "0704.0001",
+                &["hep-ph"],
+                REAL_ARXIV_PAPERS[0].0,
+                REAL_ARXIV_PAPERS[0].1,
+            ),
+            paper_jsonl_line(
+                "0704.0002",
+                &["math.CO", "cs.CG"],
+                REAL_ARXIV_PAPERS[1].0,
+                REAL_ARXIV_PAPERS[1].1,
+            ),
+        ],
     );
-    let upsert_jsonl = format!(
-        "{}\n{}\n",
-        serde_json::json!({
-            "arxiv_id": "0704.0002",
-            "categories": ["math.CO", "cs.CG"],
-            "title": REAL_ARXIV_PAPERS[1].0,
-            "content": REAL_ARXIV_PAPERS[2].1
-        }),
-        serde_json::json!({
-            "arxiv_id": "0704.0007",
-            "categories": ["quant-ph"],
-            "title": REAL_ARXIV_PAPERS[2].0,
-            "content": REAL_ARXIV_PAPERS[2].1
-        })
+    let upsert_path = TempFile::from_lines(
+        "live_upsert",
+        "jsonl",
+        [
+            paper_jsonl_line(
+                "0704.0002",
+                &["math.CO", "cs.CG"],
+                REAL_ARXIV_PAPERS[1].0,
+                REAL_ARXIV_PAPERS[2].1,
+            ),
+            paper_jsonl_line(
+                "0704.0007",
+                &["quant-ph"],
+                REAL_ARXIV_PAPERS[2].0,
+                REAL_ARXIV_PAPERS[2].1,
+            ),
+        ],
     );
-    std::fs::write(&init_path, init_jsonl).unwrap();
-    std::fs::write(&upsert_path, upsert_jsonl).unwrap();
-    std::fs::write(&delete_path, "0704.0001\n0704.9999\n").unwrap();
+    let delete_path = TempFile::new("live_delete", "txt", "0704.0001\n0704.9999\n");
 
     let created_index = std::sync::Arc::new(tokio::sync::Mutex::new(None::<IndexName>));
     let created_index_task = created_index.clone();
     let client_task = client.clone();
     let alias_task = alias.clone();
-    let init_path_task = init_path.clone();
-    let upsert_path_task = upsert_path.clone();
-    let delete_path_task = delete_path.clone();
+    let init_path_task = init_path.to_path_buf();
+    let upsert_path_task = upsert_path.to_path_buf();
+    let delete_path_task = delete_path.to_path_buf();
 
     let join_res = tokio::spawn(async move {
         let (_, rx) = watch::channel(false);
@@ -370,9 +362,6 @@ async fn live_alias_lifecycle_init_upsert_delete_and_status() {
     })
     .await;
 
-    let _ = std::fs::remove_file(&init_path);
-    let _ = std::fs::remove_file(&upsert_path);
-    let _ = std::fs::remove_file(&delete_path);
     if let Some(idx) = created_index.lock().await.clone() {
         let _ = client.delete_index(&idx).await;
     }
@@ -432,66 +421,54 @@ async fn live_rebuild_preserves_adds_deletes_and_handles_three_shards() {
     ))
     .unwrap();
 
-    let init_path = std::env::temp_dir().join(format!("live_rb_init_{}.jsonl", uuid::Uuid::new_v4().simple()));
-    let upsert_path = std::env::temp_dir().join(format!("live_rb_up_{}.jsonl", uuid::Uuid::new_v4().simple()));
-    let del_path = std::env::temp_dir().join(format!("live_rb_del_{}.txt", uuid::Uuid::new_v4().simple()));
-    let after_path = std::env::temp_dir().join(format!("live_rb_after_{}.jsonl", uuid::Uuid::new_v4().simple()));
-
-    std::fs::write(
-        &init_path,
-        format!(
-            "{}\n{}\n",
-            serde_json::json!({
-                "arxiv_id": "0704.0001",
-                "categories": ["hep-ph"],
-                "title": REAL_ARXIV_PAPERS[0].0,
-                "content": REAL_ARXIV_PAPERS[0].1
-            }),
-            serde_json::json!({
-                "arxiv_id": "0704.0002",
-                "categories": ["math.CO"],
-                "title": REAL_ARXIV_PAPERS[1].0,
-                "content": REAL_ARXIV_PAPERS[1].1
-            })
-        ),
-    )
-    .unwrap();
-    std::fs::write(
-        &upsert_path,
-        format!(
-            "{}\n",
-            serde_json::json!({
-                "arxiv_id": "0704.0007",
-                "categories": ["quant-ph"],
-                "title": REAL_ARXIV_PAPERS[2].0,
-                "content": REAL_ARXIV_PAPERS[2].1
-            })
-        ),
-    )
-    .unwrap();
-    std::fs::write(&del_path, "0704.0001\n").unwrap();
-    std::fs::write(
-        &after_path,
-        format!(
-            "{}\n",
-            serde_json::json!({
-                "arxiv_id": "0704.0010",
-                "categories": ["math.CO"],
-                "title": REAL_ARXIV_PAPERS[3].0,
-                "content": REAL_ARXIV_PAPERS[3].1
-            })
-        ),
-    )
-    .unwrap();
+    let init_path = TempFile::from_lines(
+        "live_rb_init",
+        "jsonl",
+        [
+            paper_jsonl_line(
+                "0704.0001",
+                &["hep-ph"],
+                REAL_ARXIV_PAPERS[0].0,
+                REAL_ARXIV_PAPERS[0].1,
+            ),
+            paper_jsonl_line(
+                "0704.0002",
+                &["math.CO"],
+                REAL_ARXIV_PAPERS[1].0,
+                REAL_ARXIV_PAPERS[1].1,
+            ),
+        ],
+    );
+    let upsert_path = TempFile::from_lines(
+        "live_rb_up",
+        "jsonl",
+        [paper_jsonl_line(
+            "0704.0007",
+            &["quant-ph"],
+            REAL_ARXIV_PAPERS[2].0,
+            REAL_ARXIV_PAPERS[2].1,
+        )],
+    );
+    let del_path = TempFile::new("live_rb_del", "txt", "0704.0001\n");
+    let after_path = TempFile::from_lines(
+        "live_rb_after",
+        "jsonl",
+        [paper_jsonl_line(
+            "0704.0010",
+            &["math.CO"],
+            REAL_ARXIV_PAPERS[3].0,
+            REAL_ARXIV_PAPERS[3].1,
+        )],
+    );
 
     let created_indices = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<IndexName>::new()));
     let ci_task = created_indices.clone();
     let client_task = client.clone();
     let alias_task = alias.clone();
-    let init_t = init_path.clone();
-    let up_t = upsert_path.clone();
-    let del_t = del_path.clone();
-    let after_t = after_path.clone();
+    let init_t = init_path.to_path_buf();
+    let up_t = upsert_path.to_path_buf();
+    let del_t = del_path.to_path_buf();
+    let after_t = after_path.to_path_buf();
 
     let join_res = tokio::spawn(async move {
         // Use 3 shards with 2 initial docs so at least 1 primary shard starts at max_seq_no == -1
@@ -585,10 +562,6 @@ async fn live_rebuild_preserves_adds_deletes_and_handles_three_shards() {
     })
     .await;
 
-    let _ = std::fs::remove_file(&init_path);
-    let _ = std::fs::remove_file(&upsert_path);
-    let _ = std::fs::remove_file(&del_path);
-    let _ = std::fs::remove_file(&after_path);
     for idx in created_indices.lock().await.drain(..) {
         let _ = client.delete_index(&idx).await;
     }
