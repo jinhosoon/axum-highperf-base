@@ -1,3 +1,5 @@
+mod common;
+
 use std::net::SocketAddr;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -16,7 +18,8 @@ use opensearch_pipeline::config::{BulkIngestConfig, IndexName, OpenSearchConfig}
 use opensearch_pipeline::error::{PipelineError, MAX_UPSTREAM_BODY_PREVIEW_BYTES};
 use opensearch_pipeline::query::{MultiMatchType, ScientificSearchRequest};
 use serde_json::{json, Value};
-use test_support::fixtures::REAL_ARXIV_PAPERS;
+use test_support::fixtures::{fixture_paper_lines, paper_jsonl_line, REAL_ARXIV_PAPERS};
+use test_support::temp::TempFile;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
@@ -455,11 +458,7 @@ async fn mock_index_lifecycle_search_explain_legacy_id_and_bounds() {
 
     // Body read timeout when server stalls mid-body
     let (stall_addr, stall_handle) = spawn_stalled_body_server(350).await;
-    let fast_timeout_cfg = OpenSearchConfig::new_insecure_http(format!("http://{stall_addr}"))
-        .unwrap()
-        .with_request_timeout(Duration::from_millis(100))
-        .unwrap();
-    let stall_client = OpenSearchClient::new(fast_timeout_cfg).unwrap();
+    let stall_client = common::make_client(stall_addr, Some(100));
     let timeout_err = stall_client
         .search_bm25(&index, &search_req)
         .await
@@ -482,25 +481,13 @@ async fn mock_ingest_retries_only_429_verifies_count_and_detects_mismatch_or_dup
     }));
     let (addr, server_handle) = spawn_mock_opensearch(state.clone()).await;
 
-    let tmp_path = std::env::temp_dir().join(format!(
-        "step2a_mock_ingest_{}.jsonl",
-        uuid::Uuid::new_v4().simple()
-    ));
-    let mut jsonl = String::new();
-    for (idx, (title, content)) in REAL_ARXIV_PAPERS.iter().enumerate() {
-        let rec = json!({
-            "arxiv_id": format!("0704.000{}", idx + 1),
-            "categories": "['hep-ph quant-ph']",
-            "title": title,
-            "content": content
-        });
-        jsonl.push_str(&rec.to_string());
-        jsonl.push('\n');
-    }
-    std::fs::write(&tmp_path, &jsonl).unwrap();
+    let tmp_path = TempFile::from_lines(
+        "step2a_mock_ingest",
+        "jsonl",
+        fixture_paper_lines(REAL_ARXIV_PAPERS.len(), "['hep-ph quant-ph']"),
+    );
 
-    let cfg = OpenSearchConfig::new_insecure_http(format!("http://{addr}")).unwrap();
-    let client = OpenSearchClient::new(cfg).unwrap();
+    let client = common::make_client(addr, None);
     let index = IndexName::try_new("arxiv_retry_test").unwrap();
 
     let bulk_cfg = BulkIngestConfig {
@@ -545,24 +532,17 @@ async fn mock_ingest_retries_only_429_verifies_count_and_detects_mismatch_or_dup
             actual: 3
         }
     ));
-    let _ = std::fs::remove_file(&tmp_path);
-
     // Duplicate arxiv_id in corpus stream must fail before completing
-    let dup_path = std::env::temp_dir().join(format!(
-        "step2a_mock_dup_{}.jsonl",
-        uuid::Uuid::new_v4().simple()
-    ));
-    let dup_line = json!({
-        "arxiv_id": "0704.0001",
-        "categories": "['hep-ph']",
-        "title": REAL_ARXIV_PAPERS[0].0,
-        "content": REAL_ARXIV_PAPERS[0].1
-    });
-    std::fs::write(&dup_path, format!("{dup_line}\n{dup_line}\n")).unwrap();
+    let dup_line = paper_jsonl_line(
+        "0704.0001",
+        "['hep-ph']",
+        REAL_ARXIV_PAPERS[0].0,
+        REAL_ARXIV_PAPERS[0].1,
+    );
+    let dup_path = TempFile::from_lines("step2a_mock_dup", "jsonl", [&dup_line, &dup_line]);
     let dup_err = ingest_jsonl_file(&client, &index, &dup_path, &bulk_cfg)
         .await
         .unwrap_err();
-    let _ = std::fs::remove_file(&dup_path);
     assert!(dup_err.to_string().contains("line 2: duplicate arxiv_id"));
 
     server_handle.abort();
@@ -577,26 +557,18 @@ async fn mock_ingest_restores_refresh_on_fatal_400_and_oversized_line() {
     }));
     let (addr, server_handle) = spawn_mock_opensearch(state.clone()).await;
 
-    let tmp_bad_doc = std::env::temp_dir().join(format!(
-        "step2a_mock_400_{}.jsonl",
-        uuid::Uuid::new_v4().simple()
-    ));
-    let line = json!({
-        "arxiv_id": "0704.0001",
-        "categories": "['hep-ph']",
-        "title": REAL_ARXIV_PAPERS[0].0,
-        "content": REAL_ARXIV_PAPERS[0].1
-    });
-    std::fs::write(&tmp_bad_doc, format!("{line}\n")).unwrap();
+    let tmp_bad_doc = TempFile::from_lines(
+        "step2a_mock_400",
+        "jsonl",
+        fixture_paper_lines(1, "['hep-ph']"),
+    );
 
-    let cfg = OpenSearchConfig::new_insecure_http(format!("http://{addr}")).unwrap();
-    let client = OpenSearchClient::new(cfg).unwrap();
+    let client = common::make_client(addr, None);
     let index = IndexName::try_new("arxiv_400_test").unwrap();
 
     let err = ingest_jsonl_file(&client, &index, &tmp_bad_doc, &BulkIngestConfig::default())
         .await
         .unwrap_err();
-    let _ = std::fs::remove_file(&tmp_bad_doc);
     assert!(matches!(
         err,
         PipelineError::BulkPartialFailure {
@@ -608,15 +580,10 @@ async fn mock_ingest_restores_refresh_on_fatal_400_and_oversized_line() {
     ));
     assert_eq!(state.lock().await.refresh_intervals, vec!["-1", "1s"]);
 
-    let tmp_oom = std::env::temp_dir().join(format!(
-        "step2a_mock_oom_{}.jsonl",
-        uuid::Uuid::new_v4().simple()
-    ));
-    std::fs::write(&tmp_oom, "a".repeat(140 * 1024)).unwrap();
+    let tmp_oom = TempFile::new("step2a_mock_oom", "jsonl", "a".repeat(140 * 1024));
     let oom_err = ingest_jsonl_file(&client, &index, &tmp_oom, &BulkIngestConfig::default())
         .await
         .unwrap_err();
-    let _ = std::fs::remove_file(&tmp_oom);
     assert!(matches!(oom_err, PipelineError::Validation(_)));
     assert_eq!(
         state.lock().await.refresh_intervals,
@@ -635,20 +602,13 @@ async fn mock_ingest_cancellation_restores_refresh_interval_on_drop() {
     }));
     let (addr, server_handle) = spawn_mock_opensearch(state.clone()).await;
 
-    let tmp_path = std::env::temp_dir().join(format!(
-        "step2a_mock_cancel_{}.jsonl",
-        uuid::Uuid::new_v4().simple()
-    ));
-    let rec = json!({
-        "arxiv_id": "0704.0001",
-        "categories": "['hep-ph']",
-        "title": REAL_ARXIV_PAPERS[0].0,
-        "content": REAL_ARXIV_PAPERS[0].1
-    });
-    std::fs::write(&tmp_path, format!("{rec}\n")).unwrap();
+    let tmp_path = TempFile::from_lines(
+        "step2a_mock_cancel",
+        "jsonl",
+        fixture_paper_lines(1, "['hep-ph']"),
+    );
 
-    let cfg = OpenSearchConfig::new_insecure_http(format!("http://{addr}")).unwrap();
-    let client = OpenSearchClient::new(cfg).unwrap();
+    let client = common::make_client(addr, None);
     let index = IndexName::try_new("arxiv_cancel_test").unwrap();
 
     let timed = tokio::time::timeout(
@@ -664,7 +624,6 @@ async fn mock_ingest_cancellation_restores_refresh_interval_on_drop() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let _ = std::fs::remove_file(&tmp_path);
     assert_eq!(state.lock().await.refresh_intervals, vec!["-1", "1s"]);
 
     server_handle.abort();
@@ -695,17 +654,11 @@ async fn cli_runner_executes_subcommands_end_to_end() {
     .unwrap();
     assert!(create_out.contains("created"));
 
-    let tmp_path = std::env::temp_dir().join(format!(
-        "step2a_cli_ingest_{}.jsonl",
-        uuid::Uuid::new_v4().simple()
-    ));
-    let rec = json!({
-        "arxiv_id": "0704.0001",
-        "categories": "['hep-ph']",
-        "title": REAL_ARXIV_PAPERS[0].0,
-        "content": REAL_ARXIV_PAPERS[0].1
-    });
-    std::fs::write(&tmp_path, format!("{rec}\n")).unwrap();
+    let tmp_path = TempFile::from_lines(
+        "step2a_cli_ingest",
+        "jsonl",
+        fixture_paper_lines(1, "['hep-ph']"),
+    );
 
     let ingest_out = run_from_args(
         [
@@ -720,7 +673,6 @@ async fn cli_runner_executes_subcommands_end_to_end() {
     )
     .await
     .unwrap();
-    let _ = std::fs::remove_file(&tmp_path);
     assert!(ingest_out.contains("\"total_docs\": 1"));
     assert!(ingest_out.contains("\"verified_count\": 1"));
 
@@ -770,22 +722,11 @@ async fn cli_ingest_sigterm_subprocess_cancels_cleanly_and_restores_refresh() {
     }));
     let (addr, server_handle) = spawn_mock_opensearch(state.clone()).await;
 
-    let tmp_path = std::env::temp_dir().join(format!(
-        "step2a_sigterm_{}.jsonl",
-        uuid::Uuid::new_v4().simple()
-    ));
-    let mut jsonl = String::new();
-    for (idx, (title, content)) in REAL_ARXIV_PAPERS.iter().enumerate() {
-        let rec = json!({
-            "arxiv_id": format!("0704.000{}", idx + 1),
-            "categories": "['hep-ph']",
-            "title": title,
-            "content": content
-        });
-        jsonl.push_str(&rec.to_string());
-        jsonl.push('\n');
-    }
-    std::fs::write(&tmp_path, jsonl).unwrap();
+    let tmp_path = TempFile::from_lines(
+        "step2a_sigterm",
+        "jsonl",
+        fixture_paper_lines(REAL_ARXIV_PAPERS.len(), "['hep-ph']"),
+    );
 
     let bin = env!("CARGO_BIN_EXE_opensearch-pipeline");
     let child = Command::new(bin)
@@ -831,7 +772,6 @@ async fn cli_ingest_sigterm_subprocess_cancels_cleanly_and_restores_refresh() {
         .await
         .expect("join wait_with_output")
         .expect("wait_with_output");
-    let _ = std::fs::remove_file(&tmp_path);
 
     assert!(
         !output.status.success(),
@@ -851,25 +791,13 @@ async fn mock_reingest_same_file_twice_and_resume_after_cancel_succeed() {
     }));
     let (addr, server_handle) = spawn_mock_opensearch(state.clone()).await;
 
-    let tmp_path = std::env::temp_dir().join(format!(
-        "step2a_reingest_{}.jsonl",
-        uuid::Uuid::new_v4().simple()
-    ));
-    let mut jsonl = String::new();
-    for (idx, (title, content)) in REAL_ARXIV_PAPERS.iter().enumerate() {
-        let rec = json!({
-            "arxiv_id": format!("0704.000{}", idx + 1),
-            "categories": "['hep-ph']",
-            "title": title,
-            "content": content
-        });
-        jsonl.push_str(&rec.to_string());
-        jsonl.push('\n');
-    }
-    std::fs::write(&tmp_path, &jsonl).unwrap();
+    let tmp_path = TempFile::from_lines(
+        "step2a_reingest",
+        "jsonl",
+        fixture_paper_lines(REAL_ARXIV_PAPERS.len(), "['hep-ph']"),
+    );
 
-    let cfg = OpenSearchConfig::new_insecure_http(format!("http://{addr}")).unwrap();
-    let client = OpenSearchClient::new(cfg).unwrap();
+    let client = common::make_client(addr, None);
     let index = IndexName::try_new("arxiv_reingest").unwrap();
     let bulk_cfg = BulkIngestConfig {
         batch_docs: 2,
@@ -925,7 +853,6 @@ async fn mock_reingest_same_file_twice_and_resume_after_cancel_succeed() {
     let resumed = ingest_jsonl_file(&client, &index, &tmp_path, &bulk_cfg)
         .await
         .expect("re-ingesting after partial cancel must succeed");
-    let _ = std::fs::remove_file(&tmp_path);
 
     assert_eq!(resumed.total_docs, 5);
     assert_eq!(resumed.created_docs + resumed.updated_docs, 5);
@@ -957,8 +884,7 @@ async fn mock_ingest_cancelled_at_eof_with_unsent_pending_batch_returns_cancelle
         .expect("create FIFO");
     assert!(mkfifo_status.success());
 
-    let cfg = OpenSearchConfig::new_insecure_http(format!("http://{addr}")).unwrap();
-    let client = OpenSearchClient::new(cfg).unwrap();
+    let client = common::make_client(addr, None);
     let index = IndexName::try_new("arxiv_eof_cancel").unwrap();
     let bulk_cfg = BulkIngestConfig {
         batch_docs: 10,
@@ -973,12 +899,12 @@ async fn mock_ingest_cancelled_at_eof_with_unsent_pending_batch_returns_cancelle
         ingest_jsonl_file_with_cancel(&client, &index, &ingest_path, &bulk_cfg, cancel_rx).await
     });
 
-    let rec = json!({
-        "arxiv_id": "0704.0001",
-        "categories": "['hep-ph']",
-        "title": REAL_ARXIV_PAPERS[0].0,
-        "content": REAL_ARXIV_PAPERS[0].1
-    });
+    let rec = paper_jsonl_line(
+        "0704.0001",
+        "['hep-ph']",
+        REAL_ARXIV_PAPERS[0].0,
+        REAL_ARXIV_PAPERS[0].1,
+    );
     let mut writer = tokio::fs::OpenOptions::new()
         .write(true)
         .open(&fifo_path)
@@ -1019,26 +945,18 @@ async fn mock_ingest_restores_refresh_when_disable_fails_after_apply() {
     }));
     let (addr, server_handle) = spawn_mock_opensearch(state.clone()).await;
 
-    let tmp_path = std::env::temp_dir().join(format!(
-        "step2a_disable_fail_{}.jsonl",
-        uuid::Uuid::new_v4().simple()
-    ));
-    let rec = json!({
-        "arxiv_id": "0704.0001",
-        "categories": "['hep-ph']",
-        "title": REAL_ARXIV_PAPERS[0].0,
-        "content": REAL_ARXIV_PAPERS[0].1
-    });
-    std::fs::write(&tmp_path, format!("{rec}\n")).unwrap();
+    let tmp_path = TempFile::from_lines(
+        "step2a_disable_fail",
+        "jsonl",
+        fixture_paper_lines(1, "['hep-ph']"),
+    );
 
-    let cfg = OpenSearchConfig::new_insecure_http(format!("http://{addr}")).unwrap();
-    let client = OpenSearchClient::new(cfg).unwrap();
+    let client = common::make_client(addr, None);
     let index = IndexName::try_new("arxiv_disable_fail").unwrap();
 
     let err = ingest_jsonl_file(&client, &index, &tmp_path, &BulkIngestConfig::default())
         .await
         .unwrap_err();
-    let _ = std::fs::remove_file(&tmp_path);
 
     assert!(matches!(
         err,
@@ -1062,20 +980,13 @@ async fn mock_ingest_retries_refresh_restore_when_dropped_during_restore() {
     }));
     let (addr, server_handle) = spawn_mock_opensearch(state.clone()).await;
 
-    let tmp_path = std::env::temp_dir().join(format!(
-        "step2a_drop_restore_{}.jsonl",
-        uuid::Uuid::new_v4().simple()
-    ));
-    let rec = json!({
-        "arxiv_id": "0704.0001",
-        "categories": "['hep-ph']",
-        "title": REAL_ARXIV_PAPERS[0].0,
-        "content": REAL_ARXIV_PAPERS[0].1
-    });
-    std::fs::write(&tmp_path, format!("{rec}\n")).unwrap();
+    let tmp_path = TempFile::from_lines(
+        "step2a_drop_restore",
+        "jsonl",
+        fixture_paper_lines(1, "['hep-ph']"),
+    );
 
-    let cfg = OpenSearchConfig::new_insecure_http(format!("http://{addr}")).unwrap();
-    let client = OpenSearchClient::new(cfg).unwrap();
+    let client = common::make_client(addr, None);
     let index = IndexName::try_new("arxiv_drop_restore").unwrap();
 
     let bulk_cfg = BulkIngestConfig::default();
@@ -1092,7 +1003,6 @@ async fn mock_ingest_retries_refresh_restore_when_dropped_during_restore() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let _ = std::fs::remove_file(&tmp_path);
     assert_eq!(state.lock().await.refresh_intervals, vec!["-1", "1s", "1s"]);
 
     server_handle.abort();

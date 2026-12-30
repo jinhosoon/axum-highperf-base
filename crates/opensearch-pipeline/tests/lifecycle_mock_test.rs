@@ -1,3 +1,5 @@
+mod common;
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::process::Command;
@@ -12,14 +14,14 @@ use axum::routing::{get, head, post};
 use axum::{Json, Router};
 use opensearch_pipeline::bulk::ingest_jsonl_file;
 use opensearch_pipeline::cli::{run_from_args, CliCommand};
-use opensearch_pipeline::client::OpenSearchClient;
 use opensearch_pipeline::config::{BulkIngestConfig, IndexName, OpenSearchConfig};
 use opensearch_pipeline::error::{truncate_utf8_preview, PipelineError};
 use opensearch_pipeline::lifecycle::{
     alias_status, delete_ids_from_alias, init_alias_from_file, upsert_jsonl_to_alias,
 };
 use serde_json::{json, Value};
-use test_support::fixtures::REAL_ARXIV_PAPERS;
+use test_support::fixtures::fixture_paper_lines;
+use test_support::temp::TempFile;
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex};
 
@@ -354,38 +356,19 @@ async fn handle_bulk(
     Json(json!({ "took": 1, "errors": false, "items": items })).into_response()
 }
 
-fn write_papers_jsonl(count: usize, tag: &str) -> std::path::PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "pr41_{tag}_{}.jsonl",
-        uuid::Uuid::new_v4().simple()
-    ));
-    let mut out = String::new();
-    for (i, (title, content)) in REAL_ARXIV_PAPERS.iter().take(count).enumerate() {
-        out.push_str(
-            &json!({
-                "arxiv_id": format!("0704.000{}", i + 1),
-                "categories": ["hep-ph"],
-                "title": title,
-                "content": content
-            })
-            .to_string(),
-        );
-        out.push('\n');
-    }
-    std::fs::write(&path, out).unwrap();
-    path
-}
-
-fn make_client(addr: SocketAddr) -> OpenSearchClient {
-    let cfg = OpenSearchConfig::new_insecure_http(format!("http://{addr}")).unwrap();
-    OpenSearchClient::new(cfg).unwrap()
+fn write_papers_jsonl(count: usize, tag: &str) -> TempFile {
+    TempFile::from_lines(
+        &format!("pr41_{tag}"),
+        "jsonl",
+        fixture_paper_lines(count, ["hep-ph"]),
+    )
 }
 
 #[tokio::test]
 async fn init_refuses_existing_alias_count_mismatch_and_cancel_leaves_no_alias() {
     let state = Arc::new(Mutex::new(LifecycleMockState::default()));
     let (addr, handle) = spawn_lifecycle_mock(state.clone()).await;
-    let client = make_client(addr);
+    let client = common::make_client(addr, None);
     let alias = IndexName::try_new("papers").unwrap();
     let jsonl = write_papers_jsonl(2, "init");
 
@@ -480,7 +463,6 @@ async fn init_refuses_existing_alias_count_mismatch_and_cancel_leaves_no_alias()
     )
     .await
     .unwrap();
-    let _ = std::fs::remove_file(&jsonl);
     assert_eq!(init_res.alias, "papers");
     assert_eq!(init_res.stats.verified_count, Some(2));
     assert_eq!(
@@ -501,11 +483,10 @@ async fn init_refuses_existing_alias_count_mismatch_and_cancel_leaves_no_alias()
 async fn upsert_and_delete_require_single_alias_use_require_alias_and_keep_refresh() {
     let state = Arc::new(Mutex::new(LifecycleMockState::default()));
     let (addr, handle) = spawn_lifecycle_mock(state.clone()).await;
-    let client = make_client(addr);
+    let client = common::make_client(addr, None);
     let alias = IndexName::try_new("papers").unwrap();
     let jsonl = write_papers_jsonl(2, "upsert");
-    let ids_path = std::env::temp_dir().join(format!("pr41_ids_{}.txt", uuid::Uuid::new_v4().simple()));
-    std::fs::write(&ids_path, "0704.0001\n0704.9999\n").unwrap();
+    let ids_path = TempFile::new("pr41_ids", "txt", "0704.0001\n0704.9999\n");
 
     // Missing alias -> both refused
     let (_, rx) = watch::channel(false);
@@ -571,8 +552,6 @@ async fn upsert_and_delete_require_single_alias_use_require_alias_and_keep_refre
             .unwrap_err();
     assert!(matches!(missing_err, PipelineError::BulkPartialFailure { first_status: 404, .. }));
 
-    let _ = std::fs::remove_file(&jsonl);
-    let _ = std::fs::remove_file(&ids_path);
     handle.abort();
 }
 
@@ -580,7 +559,7 @@ async fn upsert_and_delete_require_single_alias_use_require_alias_and_keep_refre
 async fn write_block_403_never_retries_and_ingest_refuses_aliased_targets() {
     let state = Arc::new(Mutex::new(LifecycleMockState::default()));
     let (addr, handle) = spawn_lifecycle_mock(state.clone()).await;
-    let client = make_client(addr);
+    let client = common::make_client(addr, None);
     let alias = IndexName::try_new("papers").unwrap();
     let jsonl = write_papers_jsonl(1, "block");
     let cfg = BulkIngestConfig {
@@ -620,7 +599,6 @@ async fn write_block_403_never_retries_and_ingest_refuses_aliased_targets() {
     .unwrap_err();
     assert!(backing_ingest.to_string().contains("alias"));
 
-    let _ = std::fs::remove_file(&jsonl);
     handle.abort();
 }
 
@@ -628,7 +606,7 @@ async fn write_block_403_never_retries_and_ingest_refuses_aliased_targets() {
 async fn shards_failed_on_refresh_count_and_restore_1s_retries_three_times() {
     let state = Arc::new(Mutex::new(LifecycleMockState::default()));
     let (addr, handle) = spawn_lifecycle_mock(state.clone()).await;
-    let client = make_client(addr);
+    let client = common::make_client(addr, None);
     let idx = IndexName::try_new("raw_idx").unwrap();
     state.lock().await.indices.insert("raw_idx".into(), HashMap::new());
 
@@ -648,7 +626,6 @@ async fn shards_failed_on_refresh_count_and_restore_1s_retries_three_times() {
     let err = ingest_jsonl_file(&client, &idx, &jsonl, &BulkIngestConfig::default())
         .await
         .unwrap_err();
-    let _ = std::fs::remove_file(&jsonl);
 
     let msg = err.to_string();
     assert!(msg.contains("raw_idx"), "missing index name: {msg}");
@@ -699,13 +676,12 @@ async fn cli_lifecycle_end_to_end_and_delete_validation_and_retries() {
     let state = Arc::new(Mutex::new(LifecycleMockState::default()));
     let (addr, handle) = spawn_lifecycle_mock(state.clone()).await;
     let os_cfg = OpenSearchConfig::new_insecure_http(format!("http://{addr}")).unwrap();
-    let client = make_client(addr);
+    let client = common::make_client(addr, None);
     let alias = IndexName::try_new("papers").unwrap();
 
     let init_file = write_papers_jsonl(2, "cli_init");
     let upsert_file = write_papers_jsonl(3, "cli_upsert");
-    let ids_file = std::env::temp_dir().join(format!("pr41_cli_ids_{}.txt", uuid::Uuid::new_v4().simple()));
-    std::fs::write(&ids_file, "0704.0001\n\n0704.0002\n0704.9999\n").unwrap();
+    let ids_file = TempFile::new("pr41_cli_ids", "txt", "0704.0001\n\n0704.0002\n0704.9999\n");
 
     // CLI init -> status -> upsert -> delete
     let init_out = run_from_args(
@@ -793,8 +769,7 @@ async fn cli_lifecycle_end_to_end_and_delete_validation_and_retries() {
     assert!(delete_out.contains("\"retried_docs\": 1"));
 
     // Duplicate ID and invalid ID in delete file must error
-    let dup_ids = std::env::temp_dir().join(format!("pr41_dup_ids_{}.txt", uuid::Uuid::new_v4().simple()));
-    std::fs::write(&dup_ids, "0704.0001\n0704.0001\n").unwrap();
+    let dup_ids = TempFile::new("pr41_dup_ids", "txt", "0704.0001\n0704.0001\n");
     let (_, rx) = watch::channel(false);
     assert!(delete_ids_from_alias(&client, &alias, &dup_ids, &BulkIngestConfig::default(), rx)
         .await
@@ -802,8 +777,7 @@ async fn cli_lifecycle_end_to_end_and_delete_validation_and_retries() {
         .to_string()
         .contains("duplicate"));
 
-    let bad_ids = std::env::temp_dir().join(format!("pr41_bad_ids_{}.txt", uuid::Uuid::new_v4().simple()));
-    std::fs::write(&bad_ids, "0704%2F0001\n").unwrap();
+    let bad_ids = TempFile::new("pr41_bad_ids", "txt", "0704%2F0001\n");
     let (_, rx) = watch::channel(false);
     assert!(delete_ids_from_alias(&client, &alias, &bad_ids, &BulkIngestConfig::default(), rx)
         .await
@@ -863,10 +837,5 @@ async fn cli_lifecycle_end_to_end_and_delete_validation_and_retries() {
         assert!(CliCommand::parse(bad_args.clone()).is_err(), "expected err for {bad_args:?}");
     }
 
-    let _ = std::fs::remove_file(&init_file);
-    let _ = std::fs::remove_file(&upsert_file);
-    let _ = std::fs::remove_file(&ids_file);
-    let _ = std::fs::remove_file(&dup_ids);
-    let _ = std::fs::remove_file(&bad_ids);
     handle.abort();
 }

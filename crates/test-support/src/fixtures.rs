@@ -1,3 +1,5 @@
+use serde_json::Value;
+
 /// Milestone 1 실제 arXiv 100k 데이터셋에서 추출한 원문 논문 5건 (`0704.0001`, `0704.0002`, `0704.0007`, `0704.0010`, `0704.0034`)
 pub const REAL_ARXIV_PAPERS: [(&str, &str); 5] = [
     (
@@ -21,3 +23,37 @@ pub const REAL_ARXIV_PAPERS: [(&str, &str); 5] = [
         "This is a supplement to the paper arXiv:q-bio/0701050, containing the text of correspondence sent to Nature in 1990.",
     ),
 ];
+
+/// Formats one paper JSONL record; `categories` accepts a JSON array or raw string.
+pub fn paper_jsonl_line(
+    arxiv_id: &str,
+    categories: impl Into<Value>,
+    title: &str,
+    content: &str,
+) -> String {
+    serde_json::json!({
+        "arxiv_id": arxiv_id,
+        "categories": categories.into(),
+        "title": title,
+        "content": content,
+    })
+    .to_string()
+}
+
+/// Builds `count` JSONL lines from [`REAL_ARXIV_PAPERS`] with sequential IDs `0704.0001..`.
+pub fn fixture_paper_lines(count: usize, categories: impl Into<Value>) -> Vec<String> {
+    let categories = categories.into();
+    REAL_ARXIV_PAPERS
+        .iter()
+        .take(count)
+        .enumerate()
+        .map(|(i, (title, content))| {
+            paper_jsonl_line(
+                &format!("0704.000{}", i + 1),
+                categories.clone(),
+                title,
+                content,
+            )
+        })
+        .collect()
+}
