@@ -27,7 +27,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: rust-api
-          image: ghcr.io/jinhosoon/axum-highperf-base:5f34cb3
+          image: ghcr.io/jinhosoon/axum-highperf-base:2c1e805
           ports:
             - containerPort: 8080
               protocol: TCP
