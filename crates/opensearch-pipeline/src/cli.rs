@@ -130,9 +130,15 @@ impl CliCommand {
             "init" => parse_init(&rest),
             "upsert" => parse_upsert(&rest),
             "delete" => parse_delete(&rest),
-            "status" => parse_status(&rest),
-            "unlock" => parse_unlock(&rest),
-            "rebuild" => parse_rebuild(&rest),
+            "status" => Ok(CliCommand::Status {
+                alias: parse_alias_only(&rest, "status")?,
+            }),
+            "unlock" => Ok(CliCommand::Unlock {
+                alias: parse_alias_only(&rest, "unlock")?,
+            }),
+            "rebuild" => Ok(CliCommand::Rebuild {
+                alias: parse_alias_only(&rest, "rebuild")?,
+            }),
             "create-index" => parse_create_index(&rest),
             "analyze" => parse_analyze(&rest),
             "ingest" => parse_ingest(&rest),
@@ -197,13 +203,10 @@ pub async fn run_command(cmd: CliCommand, cfg: OpenSearchConfig) -> Result<Strin
             bulk_cfg,
         } => {
             let client = OpenSearchClient::new(cfg)?;
-            let (cancel_tx, cancel_rx) = watch::channel(false);
-            let signal_handle = spawn_termination_signal_watcher(cancel_tx);
-            let res =
+            run_with_signal_json(|cancel_rx| {
                 init_alias_from_file(&client, &alias, file, shards, replicas, &bulk_cfg, cancel_rx)
-                    .await;
-            signal_handle.abort();
-            Ok(serde_json::to_string_pretty(&res?)?)
+            })
+            .await
         }
         CliCommand::Upsert {
             alias,
@@ -211,11 +214,10 @@ pub async fn run_command(cmd: CliCommand, cfg: OpenSearchConfig) -> Result<Strin
             bulk_cfg,
         } => {
             let client = OpenSearchClient::new(cfg)?;
-            let (cancel_tx, cancel_rx) = watch::channel(false);
-            let signal_handle = spawn_termination_signal_watcher(cancel_tx);
-            let res = upsert_jsonl_to_alias(&client, &alias, file, &bulk_cfg, cancel_rx).await;
-            signal_handle.abort();
-            Ok(serde_json::to_string_pretty(&res?)?)
+            run_with_signal_json(|cancel_rx| {
+                upsert_jsonl_to_alias(&client, &alias, file, &bulk_cfg, cancel_rx)
+            })
+            .await
         }
         CliCommand::Delete {
             alias,
@@ -223,11 +225,10 @@ pub async fn run_command(cmd: CliCommand, cfg: OpenSearchConfig) -> Result<Strin
             bulk_cfg,
         } => {
             let client = OpenSearchClient::new(cfg)?;
-            let (cancel_tx, cancel_rx) = watch::channel(false);
-            let signal_handle = spawn_termination_signal_watcher(cancel_tx);
-            let res = delete_ids_from_alias(&client, &alias, ids_file, &bulk_cfg, cancel_rx).await;
-            signal_handle.abort();
-            Ok(serde_json::to_string_pretty(&res?)?)
+            run_with_signal_json(|cancel_rx| {
+                delete_ids_from_alias(&client, &alias, ids_file, &bulk_cfg, cancel_rx)
+            })
+            .await
         }
         CliCommand::Status { alias } => {
             let client = OpenSearchClient::new(cfg)?;
@@ -241,11 +242,7 @@ pub async fn run_command(cmd: CliCommand, cfg: OpenSearchConfig) -> Result<Strin
         }
         CliCommand::Rebuild { alias } => {
             let client = OpenSearchClient::new(cfg)?;
-            let (cancel_tx, cancel_rx) = watch::channel(false);
-            let signal_handle = spawn_termination_signal_watcher(cancel_tx);
-            let res = rebuild_alias(&client, &alias, cancel_rx).await;
-            signal_handle.abort();
-            Ok(serde_json::to_string_pretty(&res?)?)
+            run_with_signal_json(|cancel_rx| rebuild_alias(&client, &alias, cancel_rx)).await
         }
         CliCommand::CreateIndex {
             index,
@@ -279,13 +276,10 @@ pub async fn run_command(cmd: CliCommand, cfg: OpenSearchConfig) -> Result<Strin
         } => {
             let client = OpenSearchClient::new(cfg)?;
             ensure_not_aliased_index(&client, &index).await?;
-            let (cancel_tx, cancel_rx) = watch::channel(false);
-            let signal_handle = spawn_termination_signal_watcher(cancel_tx);
-            let res = ingest_jsonl_file_with_cancel(&client, &index, file, &bulk_cfg, cancel_rx)
-                .await;
-            signal_handle.abort();
-            let stats = res?;
-            Ok(serde_json::to_string_pretty(&stats)?)
+            run_with_signal_json(|cancel_rx| {
+                ingest_jsonl_file_with_cancel(&client, &index, file, &bulk_cfg, cancel_rx)
+            })
+            .await
         }
         CliCommand::Search {
             index,
@@ -317,6 +311,19 @@ pub async fn run_command(cmd: CliCommand, cfg: OpenSearchConfig) -> Result<Strin
             Ok(serde_json::to_string_pretty(&resp)?)
         }
     }
+}
+
+async fn run_with_signal_json<T, F, Fut>(op: F) -> Result<String, PipelineError>
+where
+    T: serde::Serialize,
+    F: FnOnce(watch::Receiver<bool>) -> Fut,
+    Fut: std::future::Future<Output = Result<T, PipelineError>>,
+{
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let signal_handle = spawn_termination_signal_watcher(cancel_tx);
+    let res = op(cancel_rx).await;
+    signal_handle.abort();
+    Ok(serde_json::to_string_pretty(&res?)?)
 }
 
 fn spawn_termination_signal_watcher(cancel_tx: watch::Sender<bool>) -> tokio::task::JoinHandle<()> {
@@ -526,7 +533,7 @@ fn parse_delete(args: &[String]) -> Result<CliCommand, PipelineError> {
     })
 }
 
-fn parse_status(args: &[String]) -> Result<CliCommand, PipelineError> {
+fn parse_alias_only(args: &[String], cmd_name: &str) -> Result<IndexName, PipelineError> {
     let mut alias = IndexName::try_new(DEFAULT_ALIAS_NAME)?;
     let mut i = 0usize;
 
@@ -535,52 +542,14 @@ fn parse_status(args: &[String]) -> Result<CliCommand, PipelineError> {
             "--alias" => alias = IndexName::try_new(next_value(args, &mut i, "--alias")?)?,
             other => {
                 return Err(PipelineError::Validation(format!(
-                    "unexpected flag '{other}' for status"
+                    "unexpected flag '{other}' for {cmd_name}"
                 )));
             }
         }
         i += 1;
     }
 
-    Ok(CliCommand::Status { alias })
-}
-
-fn parse_unlock(args: &[String]) -> Result<CliCommand, PipelineError> {
-    let mut alias = IndexName::try_new(DEFAULT_ALIAS_NAME)?;
-    let mut i = 0usize;
-
-    while i < args.len() {
-        match args[i].as_str() {
-            "--alias" => alias = IndexName::try_new(next_value(args, &mut i, "--alias")?)?,
-            other => {
-                return Err(PipelineError::Validation(format!(
-                    "unexpected flag '{other}' for unlock"
-                )));
-            }
-        }
-        i += 1;
-    }
-
-    Ok(CliCommand::Unlock { alias })
-}
-
-fn parse_rebuild(args: &[String]) -> Result<CliCommand, PipelineError> {
-    let mut alias = IndexName::try_new(DEFAULT_ALIAS_NAME)?;
-    let mut i = 0usize;
-
-    while i < args.len() {
-        match args[i].as_str() {
-            "--alias" => alias = IndexName::try_new(next_value(args, &mut i, "--alias")?)?,
-            other => {
-                return Err(PipelineError::Validation(format!(
-                    "unexpected flag '{other}' for rebuild"
-                )));
-            }
-        }
-        i += 1;
-    }
-
-    Ok(CliCommand::Rebuild { alias })
+    Ok(alias)
 }
 
 fn parse_create_index(args: &[String]) -> Result<CliCommand, PipelineError> {
@@ -683,7 +652,19 @@ fn parse_ingest(args: &[String]) -> Result<CliCommand, PipelineError> {
     })
 }
 
-fn parse_search(args: &[String]) -> Result<CliCommand, PipelineError> {
+struct SearchOptions {
+    query: String,
+    limit: Option<usize>,
+    categories: Vec<String>,
+    match_type: MultiMatchType,
+    track_total_hits: bool,
+}
+
+fn parse_search_options(
+    args: &[String],
+    cmd_name: &str,
+    allow_index: bool,
+) -> Result<(Option<IndexName>, SearchOptions), PipelineError> {
     let mut index: Option<IndexName> = None;
     let mut query: Option<String> = None;
     let mut limit: Option<usize> = None;
@@ -694,7 +675,9 @@ fn parse_search(args: &[String]) -> Result<CliCommand, PipelineError> {
 
     while i < args.len() {
         match args[i].as_str() {
-            "--index" => index = Some(IndexName::try_new(next_value(args, &mut i, "--index")?)?),
+            "--index" if allow_index => {
+                index = Some(IndexName::try_new(next_value(args, &mut i, "--index")?)?)
+            }
             "--query" => query = Some(next_value(args, &mut i, "--query")?),
             "--limit" => {
                 limit = Some(parse_usize_range(
@@ -712,20 +695,39 @@ fn parse_search(args: &[String]) -> Result<CliCommand, PipelineError> {
             "--track-total-hits" => track_total_hits = true,
             other => {
                 return Err(PipelineError::Validation(format!(
-                    "unexpected flag '{other}' for search"
+                    "unexpected flag '{other}' for {cmd_name}"
                 )));
             }
         }
         i += 1;
     }
 
+    if allow_index && index.is_none() {
+        return Err(PipelineError::Validation("--index is required".into()));
+    }
+    let query = query.ok_or_else(|| PipelineError::Validation("--query is required".into()))?;
+
+    Ok((
+        index,
+        SearchOptions {
+            query,
+            limit,
+            categories,
+            match_type,
+            track_total_hits,
+        },
+    ))
+}
+
+fn parse_search(args: &[String]) -> Result<CliCommand, PipelineError> {
+    let (index, opts) = parse_search_options(args, "search", true)?;
     Ok(CliCommand::Search {
         index: index.ok_or_else(|| PipelineError::Validation("--index is required".into()))?,
-        query: query.ok_or_else(|| PipelineError::Validation("--query is required".into()))?,
-        limit,
-        categories,
-        match_type,
-        track_total_hits,
+        query: opts.query,
+        limit: opts.limit,
+        categories: opts.categories,
+        match_type: opts.match_type,
+        track_total_hits: opts.track_total_hits,
     })
 }
 
@@ -762,44 +764,12 @@ fn parse_explain(args: &[String]) -> Result<CliCommand, PipelineError> {
 }
 
 fn parse_print_query_dsl(args: &[String]) -> Result<CliCommand, PipelineError> {
-    let mut query: Option<String> = None;
-    let mut limit: Option<usize> = None;
-    let mut categories = Vec::new();
-    let mut match_type = MultiMatchType::default();
-    let mut track_total_hits = false;
-    let mut i = 0usize;
-
-    while i < args.len() {
-        match args[i].as_str() {
-            "--query" => query = Some(next_value(args, &mut i, "--query")?),
-            "--limit" => {
-                limit = Some(parse_usize_range(
-                    args,
-                    &mut i,
-                    "--limit",
-                    1,
-                    MAX_SEARCH_LIMIT,
-                )?)
-            }
-            "--category" => categories.push(next_value(args, &mut i, "--category")?),
-            "--mode" => {
-                match_type = MultiMatchType::from_cli_str(&next_value(args, &mut i, "--mode")?)?
-            }
-            "--track-total-hits" => track_total_hits = true,
-            other => {
-                return Err(PipelineError::Validation(format!(
-                    "unexpected flag '{other}' for print-query-dsl"
-                )));
-            }
-        }
-        i += 1;
-    }
-
+    let (_, opts) = parse_search_options(args, "print-query-dsl", false)?;
     Ok(CliCommand::PrintQueryDsl {
-        query: query.ok_or_else(|| PipelineError::Validation("--query is required".into()))?,
-        limit,
-        categories,
-        match_type,
-        track_total_hits,
+        query: opts.query,
+        limit: opts.limit,
+        categories: opts.categories,
+        match_type: opts.match_type,
+        track_total_hits: opts.track_total_hits,
     })
 }

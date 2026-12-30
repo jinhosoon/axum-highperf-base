@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use domain::{LoadTracker, WritePolicy};
 use grpc_service::{
-    GrpcServerConfig, DEFAULT_GRPC_MAX_CONCURRENCY, DEFAULT_GRPC_MAX_CONCURRENT_STREAMS,
-    DEFAULT_GRPC_MAX_CONNECTIONS, DEFAULT_GRPC_SHUTDOWN_DRAIN_TIMEOUT,
+    parse_bool_flag, parse_bounded_usize, GrpcServerConfig, DEFAULT_GRPC_MAX_CONCURRENCY,
+    DEFAULT_GRPC_MAX_CONCURRENT_STREAMS, DEFAULT_GRPC_MAX_CONNECTIONS,
+    DEFAULT_GRPC_SHUTDOWN_DRAIN_TIMEOUT,
 };
 use search_core::{SearchEngine, DEFAULT_MAX_ITEMS};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -18,18 +19,6 @@ fn init_tracing() {
         )
         .with(tracing_subscriber::fmt::layer())
         .init();
-}
-
-fn parse_bool_flag(raw: Option<&str>) -> bool {
-    raw.map(str::trim)
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-}
-
-fn parse_bounded_usize(raw: Option<&str>, default: usize, max: usize) -> usize {
-    raw.map(str::trim)
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&n| (1..=max).contains(&n))
-        .unwrap_or(default)
 }
 
 async fn shutdown_signal() {
