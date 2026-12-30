@@ -24,6 +24,27 @@ async fn wait_for_shutdown(mut rx: watch::Receiver<bool>) {
     }
 }
 
+type BoxError = Box<dyn Error + Send + Sync>;
+type ServerTaskResult = Result<Result<(), BoxError>, tokio::task::JoinError>;
+
+fn record_drain_failure(failure: &mut Option<BoxError>, res: Option<ServerTaskResult>) {
+    if let Some(res) = res {
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                if failure.is_none() {
+                    *failure = Some(err);
+                }
+            }
+            Err(join_err) => {
+                if failure.is_none() {
+                    *failure = Some(Box::new(join_err));
+                }
+            }
+        }
+    }
+}
+
 /// `AppConfig`에 지정된 HTTP 및 선택적 gRPC 주소를 바인딩하여 통합 서버를 구동합니다.
 /// gRPC 바인딩 실패 시 이미 열린 HTTP 리스너는 즉시 드롭됩니다.
 pub async fn serve_unified_from_config<F>(
@@ -296,36 +317,8 @@ where
 
     match tokio::time::timeout(drain_timeout, drain_fut).await {
         Ok((http_res, grpc_res)) => {
-            if let Some(res) = http_res {
-                match res {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => {
-                        if failure.is_none() {
-                            failure = Some(err);
-                        }
-                    }
-                    Err(join_err) => {
-                        if failure.is_none() {
-                            failure = Some(Box::new(join_err));
-                        }
-                    }
-                }
-            }
-            if let Some(res) = grpc_res {
-                match res {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => {
-                        if failure.is_none() {
-                            failure = Some(err);
-                        }
-                    }
-                    Err(join_err) => {
-                        if failure.is_none() {
-                            failure = Some(Box::new(join_err));
-                        }
-                    }
-                }
-            }
+            record_drain_failure(&mut failure, http_res);
+            record_drain_failure(&mut failure, grpc_res);
         }
         Err(_) => {
             tracing::warn!(

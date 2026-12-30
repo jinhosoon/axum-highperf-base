@@ -552,6 +552,42 @@ where
     result
 }
 
+/// Parses a boolean opt-in env flag (`"1"` or case-insensitive `"true"` only).
+pub fn parse_bool_flag(raw: Option<&str>) -> bool {
+    raw.map(str::trim)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// Parses an integer env value within `1..=max`, falling back to `default`.
+pub fn parse_bounded_usize(raw: Option<&str>, default: usize, max: usize) -> usize {
+    raw.map(str::trim)
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| (1..=max).contains(&n))
+        .unwrap_or(default)
+}
+
+fn build_grpc_router(
+    engine: SearchEngine,
+    config: &GrpcServerConfig,
+) -> tonic::transport::server::Router {
+    let max_streams = config.max_concurrent_streams.max(1);
+    let service = ItemServiceServer::new(GrpcItemService::new(
+        engine,
+        config.write_policy.clone(),
+        config.load_tracker.clone(),
+        config.request_timeout,
+    ))
+    .max_decoding_message_size(config.max_decoding_message_size);
+
+    Server::builder()
+        .timeout(config.request_timeout)
+        .max_connection_age(config.max_connection_age)
+        .max_connection_age_grace(config.max_connection_age_grace)
+        .max_concurrent_streams(Some(max_streams))
+        .concurrency_limit_per_connection(max_streams as usize)
+        .add_service(service)
+}
+
 /// Runs the gRPC server over a custom incoming stream (used by `serve_grpc_with_listener` and failure-propagation tests).
 pub async fn serve_grpc_with_incoming<I, IO, IE, F>(
     incoming: I,
@@ -566,28 +602,14 @@ where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     let drain_timeout = config.shutdown_drain_timeout;
-    let max_streams = config.max_concurrent_streams.max(1);
-    let service = ItemServiceServer::new(GrpcItemService::new(
-        engine,
-        config.write_policy,
-        config.load_tracker,
-        config.request_timeout,
-    ))
-    .max_decoding_message_size(config.max_decoding_message_size);
+    let router = build_grpc_router(engine, &config);
 
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
-    let server_fut = Server::builder()
-        .timeout(config.request_timeout)
-        .max_connection_age(config.max_connection_age)
-        .max_connection_age_grace(config.max_connection_age_grace)
-        .max_concurrent_streams(Some(max_streams))
-        .concurrency_limit_per_connection(max_streams as usize)
-        .add_service(service)
-        .serve_with_incoming_shutdown(incoming, async move {
-            if !*shutdown_rx.borrow() {
-                let _ = shutdown_rx.changed().await;
-            }
-        });
+    let server_fut = router.serve_with_incoming_shutdown(incoming, async move {
+        if !*shutdown_rx.borrow() {
+            let _ = shutdown_rx.changed().await;
+        }
+    });
     tokio::pin!(server_fut);
     tokio::pin!(shutdown);
 
@@ -650,25 +672,10 @@ pub async fn spawn_grpc_server_with_config(
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let incoming = bounded_nodelay_incoming(listener, config.max_connections);
-    let max_streams = config.max_concurrent_streams.max(1);
-    let service = ItemServiceServer::new(GrpcItemService::new(
-        engine,
-        config.write_policy,
-        config.load_tracker,
-        config.request_timeout,
-    ))
-    .max_decoding_message_size(config.max_decoding_message_size);
+    let router = build_grpc_router(engine, &config);
 
     let handle = tokio::spawn(async move {
-        let _ = Server::builder()
-            .timeout(config.request_timeout)
-            .max_connection_age(config.max_connection_age)
-            .max_connection_age_grace(config.max_connection_age_grace)
-            .max_concurrent_streams(Some(max_streams))
-            .concurrency_limit_per_connection(max_streams as usize)
-            .add_service(service)
-            .serve_with_incoming(incoming)
-            .await;
+        let _ = router.serve_with_incoming(incoming).await;
     });
 
     Ok((addr, handle))

@@ -92,21 +92,14 @@ impl AppConfig {
         }
     }
 
-    fn parse_positive_usize_bounded(raw: Option<&str>, default: usize, max: usize) -> usize {
-        raw.map(str::trim)
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&n| (1..=max).contains(&n))
-            .unwrap_or(default)
-    }
-
     /// `MAX_CONCURRENCY` 문자열을 Tokio `Semaphore::MAX_PERMITS` 이내의 안전한 양수로 파싱
     pub fn parse_max_concurrency(raw: Option<&str>) -> usize {
-        Self::parse_positive_usize_bounded(raw, 1024, tokio::sync::Semaphore::MAX_PERMITS)
+        grpc_service::parse_bounded_usize(raw, 1024, tokio::sync::Semaphore::MAX_PERMITS)
     }
 
     /// `MAX_IN_MEMORY_ITEMS` 문자열을 양수(`>= 1`, 기본 `50_000`)로 파싱
     pub fn parse_max_in_memory_items(raw: Option<&str>) -> usize {
-        Self::parse_positive_usize_bounded(raw, 50_000, usize::MAX)
+        grpc_service::parse_bounded_usize(raw, 50_000, usize::MAX)
     }
 
     /// 선택적 포트(`GRPC_PORT`) 파싱 — 미설정·빈 문자열·`"0"`이면 비활성화(`None`)
@@ -126,23 +119,22 @@ impl AppConfig {
 
     /// `ALLOW_UNAUTHENTICATED_WRITES` 같은 불리언 opt-in 플래그 파싱 (`"1"` 또는 `"true"`만 허용)
     pub fn parse_bool_flag(raw: Option<&str>) -> bool {
-        raw.map(str::trim)
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        grpc_service::parse_bool_flag(raw)
     }
 
     /// `GRPC_MAX_CONNECTIONS` 파싱 (기본 `32`, 범위 `1..=4096`)
     pub fn parse_grpc_max_connections(raw: Option<&str>) -> usize {
-        Self::parse_positive_usize_bounded(raw, 32, 4_096)
+        grpc_service::parse_bounded_usize(raw, 32, 4_096)
     }
 
     /// `GRPC_MAX_CONCURRENT_STREAMS` 파싱 (기본 `16`, 범위 `1..=1024`)
     pub fn parse_grpc_max_concurrent_streams(raw: Option<&str>) -> u32 {
-        Self::parse_positive_usize_bounded(raw, 16, 1_024) as u32
+        grpc_service::parse_bounded_usize(raw, 16, 1_024) as u32
     }
 
     /// `SHUTDOWN_DRAIN_TIMEOUT_SECS` 파싱 (기본 `15초`, 범위 `1..=300초`)
     pub fn parse_shutdown_drain_timeout(raw: Option<&str>) -> Duration {
-        let secs = Self::parse_positive_usize_bounded(
+        let secs = grpc_service::parse_bounded_usize(
             raw,
             DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS as usize,
             300,
