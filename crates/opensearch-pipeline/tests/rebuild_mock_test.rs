@@ -561,7 +561,7 @@ fn make_client(addr: SocketAddr, timeout_ms: u64) -> opensearch_pipeline::client
 }
 
 fn write_one_paper() -> TempFile {
-    TempFile::from_lines("pr42_one", "jsonl", fixture_paper_lines(1, &["hep-ph"]))
+    TempFile::from_lines("pr42_one", "jsonl", fixture_paper_lines(1, ["hep-ph"]))
 }
 
 #[tokio::test]

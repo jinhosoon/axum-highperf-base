@@ -18,7 +18,7 @@ use opensearch_pipeline::config::{BulkIngestConfig, IndexName, OpenSearchConfig}
 use opensearch_pipeline::error::{PipelineError, MAX_UPSTREAM_BODY_PREVIEW_BYTES};
 use opensearch_pipeline::query::{MultiMatchType, ScientificSearchRequest};
 use serde_json::{json, Value};
-use test_support::fixtures::{paper_jsonl_line_raw_categories, REAL_ARXIV_PAPERS};
+use test_support::fixtures::{fixture_paper_lines, paper_jsonl_line, REAL_ARXIV_PAPERS};
 use test_support::temp::TempFile;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
@@ -484,14 +484,7 @@ async fn mock_ingest_retries_only_429_verifies_count_and_detects_mismatch_or_dup
     let tmp_path = TempFile::from_lines(
         "step2a_mock_ingest",
         "jsonl",
-        REAL_ARXIV_PAPERS.iter().enumerate().map(|(idx, (title, content))| {
-            paper_jsonl_line_raw_categories(
-                &format!("0704.000{}", idx + 1),
-                "['hep-ph quant-ph']",
-                title,
-                content,
-            )
-        }),
+        fixture_paper_lines(REAL_ARXIV_PAPERS.len(), "['hep-ph quant-ph']"),
     );
 
     let client = common::make_client(addr, None);
@@ -540,7 +533,7 @@ async fn mock_ingest_retries_only_429_verifies_count_and_detects_mismatch_or_dup
         }
     ));
     // Duplicate arxiv_id in corpus stream must fail before completing
-    let dup_line = paper_jsonl_line_raw_categories(
+    let dup_line = paper_jsonl_line(
         "0704.0001",
         "['hep-ph']",
         REAL_ARXIV_PAPERS[0].0,
@@ -567,12 +560,7 @@ async fn mock_ingest_restores_refresh_on_fatal_400_and_oversized_line() {
     let tmp_bad_doc = TempFile::from_lines(
         "step2a_mock_400",
         "jsonl",
-        [paper_jsonl_line_raw_categories(
-            "0704.0001",
-            "['hep-ph']",
-            REAL_ARXIV_PAPERS[0].0,
-            REAL_ARXIV_PAPERS[0].1,
-        )],
+        fixture_paper_lines(1, "['hep-ph']"),
     );
 
     let client = common::make_client(addr, None);
@@ -617,12 +605,7 @@ async fn mock_ingest_cancellation_restores_refresh_interval_on_drop() {
     let tmp_path = TempFile::from_lines(
         "step2a_mock_cancel",
         "jsonl",
-        [paper_jsonl_line_raw_categories(
-            "0704.0001",
-            "['hep-ph']",
-            REAL_ARXIV_PAPERS[0].0,
-            REAL_ARXIV_PAPERS[0].1,
-        )],
+        fixture_paper_lines(1, "['hep-ph']"),
     );
 
     let client = common::make_client(addr, None);
@@ -674,12 +657,7 @@ async fn cli_runner_executes_subcommands_end_to_end() {
     let tmp_path = TempFile::from_lines(
         "step2a_cli_ingest",
         "jsonl",
-        [paper_jsonl_line_raw_categories(
-            "0704.0001",
-            "['hep-ph']",
-            REAL_ARXIV_PAPERS[0].0,
-            REAL_ARXIV_PAPERS[0].1,
-        )],
+        fixture_paper_lines(1, "['hep-ph']"),
     );
 
     let ingest_out = run_from_args(
@@ -747,14 +725,7 @@ async fn cli_ingest_sigterm_subprocess_cancels_cleanly_and_restores_refresh() {
     let tmp_path = TempFile::from_lines(
         "step2a_sigterm",
         "jsonl",
-        REAL_ARXIV_PAPERS.iter().enumerate().map(|(idx, (title, content))| {
-            paper_jsonl_line_raw_categories(
-                &format!("0704.000{}", idx + 1),
-                "['hep-ph']",
-                title,
-                content,
-            )
-        }),
+        fixture_paper_lines(REAL_ARXIV_PAPERS.len(), "['hep-ph']"),
     );
 
     let bin = env!("CARGO_BIN_EXE_opensearch-pipeline");
@@ -823,14 +794,7 @@ async fn mock_reingest_same_file_twice_and_resume_after_cancel_succeed() {
     let tmp_path = TempFile::from_lines(
         "step2a_reingest",
         "jsonl",
-        REAL_ARXIV_PAPERS.iter().enumerate().map(|(idx, (title, content))| {
-            paper_jsonl_line_raw_categories(
-                &format!("0704.000{}", idx + 1),
-                "['hep-ph']",
-                title,
-                content,
-            )
-        }),
+        fixture_paper_lines(REAL_ARXIV_PAPERS.len(), "['hep-ph']"),
     );
 
     let client = common::make_client(addr, None);
@@ -935,7 +899,7 @@ async fn mock_ingest_cancelled_at_eof_with_unsent_pending_batch_returns_cancelle
         ingest_jsonl_file_with_cancel(&client, &index, &ingest_path, &bulk_cfg, cancel_rx).await
     });
 
-    let rec = paper_jsonl_line_raw_categories(
+    let rec = paper_jsonl_line(
         "0704.0001",
         "['hep-ph']",
         REAL_ARXIV_PAPERS[0].0,
@@ -984,12 +948,7 @@ async fn mock_ingest_restores_refresh_when_disable_fails_after_apply() {
     let tmp_path = TempFile::from_lines(
         "step2a_disable_fail",
         "jsonl",
-        [paper_jsonl_line_raw_categories(
-            "0704.0001",
-            "['hep-ph']",
-            REAL_ARXIV_PAPERS[0].0,
-            REAL_ARXIV_PAPERS[0].1,
-        )],
+        fixture_paper_lines(1, "['hep-ph']"),
     );
 
     let client = common::make_client(addr, None);
@@ -1024,12 +983,7 @@ async fn mock_ingest_retries_refresh_restore_when_dropped_during_restore() {
     let tmp_path = TempFile::from_lines(
         "step2a_drop_restore",
         "jsonl",
-        [paper_jsonl_line_raw_categories(
-            "0704.0001",
-            "['hep-ph']",
-            REAL_ARXIV_PAPERS[0].0,
-            REAL_ARXIV_PAPERS[0].1,
-        )],
+        fixture_paper_lines(1, "['hep-ph']"),
     );
 
     let client = common::make_client(addr, None);

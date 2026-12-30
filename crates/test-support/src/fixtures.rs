@@ -1,3 +1,5 @@
+use serde_json::Value;
+
 /// Milestone 1 실제 arXiv 100k 데이터셋에서 추출한 원문 논문 5건 (`0704.0001`, `0704.0002`, `0704.0007`, `0704.0010`, `0704.0034`)
 pub const REAL_ARXIV_PAPERS: [(&str, &str); 5] = [
     (
@@ -22,77 +24,36 @@ pub const REAL_ARXIV_PAPERS: [(&str, &str); 5] = [
     ),
 ];
 
-fn push_json_escaped(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                use std::fmt::Write;
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
-/// Formats one paper JSONL record with a JSON array of categories (`["hep-ph", ...]`).
-pub fn paper_jsonl_line(arxiv_id: &str, categories: &[&str], title: &str, content: &str) -> String {
-    let mut cats = String::from("[");
-    for (i, c) in categories.iter().enumerate() {
-        if i > 0 {
-            cats.push(',');
-        }
-        push_json_escaped(&mut cats, c);
-    }
-    cats.push(']');
-    format_paper_record(arxiv_id, &cats, title, content)
-}
-
-/// Formats one paper JSONL record with a raw string `categories` field (e.g. `"['hep-ph']"`).
-pub fn paper_jsonl_line_raw_categories(
+/// Formats one paper JSONL record; `categories` accepts a JSON array or raw string.
+pub fn paper_jsonl_line(
     arxiv_id: &str,
-    categories: &str,
+    categories: impl Into<Value>,
     title: &str,
     content: &str,
 ) -> String {
-    let mut cats = String::new();
-    push_json_escaped(&mut cats, categories);
-    format_paper_record(arxiv_id, &cats, title, content)
-}
-
-fn format_paper_record(
-    arxiv_id: &str,
-    categories_json: &str,
-    title: &str,
-    content: &str,
-) -> String {
-    let mut out = String::with_capacity(arxiv_id.len() + categories_json.len() + title.len() + content.len() + 64);
-    out.push_str("{\"arxiv_id\":");
-    push_json_escaped(&mut out, arxiv_id);
-    out.push_str(",\"categories\":");
-    out.push_str(categories_json);
-    out.push_str(",\"title\":");
-    push_json_escaped(&mut out, title);
-    out.push_str(",\"content\":");
-    push_json_escaped(&mut out, content);
-    out.push('}');
-    out
+    serde_json::json!({
+        "arxiv_id": arxiv_id,
+        "categories": categories.into(),
+        "title": title,
+        "content": content,
+    })
+    .to_string()
 }
 
 /// Builds `count` JSONL lines from [`REAL_ARXIV_PAPERS`] with sequential IDs `0704.0001..`.
-pub fn fixture_paper_lines(count: usize, categories: &[&str]) -> Vec<String> {
+pub fn fixture_paper_lines(count: usize, categories: impl Into<Value>) -> Vec<String> {
+    let categories = categories.into();
     REAL_ARXIV_PAPERS
         .iter()
         .take(count)
         .enumerate()
         .map(|(i, (title, content))| {
-            paper_jsonl_line(&format!("0704.000{}", i + 1), categories, title, content)
+            paper_jsonl_line(
+                &format!("0704.000{}", i + 1),
+                categories.clone(),
+                title,
+                content,
+            )
         })
         .collect()
 }

@@ -360,7 +360,7 @@ fn write_papers_jsonl(count: usize, tag: &str) -> TempFile {
     TempFile::from_lines(
         &format!("pr41_{tag}"),
         "jsonl",
-        fixture_paper_lines(count, &["hep-ph"]),
+        fixture_paper_lines(count, ["hep-ph"]),
     )
 }
 

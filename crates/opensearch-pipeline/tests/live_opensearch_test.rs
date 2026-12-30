@@ -206,7 +206,7 @@ async fn live_bulk_ingest_search_filter_explain_and_strict_mapping() {
                     .collect();
                 paper_jsonl_line(
                     &format!("file-{}", ids[i]),
-                    &cats,
+                    cats,
                     &doc.title,
                     &doc.content,
                 )
@@ -250,13 +250,13 @@ async fn live_alias_lifecycle_init_upsert_delete_and_status() {
         [
             paper_jsonl_line(
                 "0704.0001",
-                &["hep-ph"],
+                ["hep-ph"],
                 REAL_ARXIV_PAPERS[0].0,
                 REAL_ARXIV_PAPERS[0].1,
             ),
             paper_jsonl_line(
                 "0704.0002",
-                &["math.CO", "cs.CG"],
+                ["math.CO", "cs.CG"],
                 REAL_ARXIV_PAPERS[1].0,
                 REAL_ARXIV_PAPERS[1].1,
             ),
@@ -268,13 +268,13 @@ async fn live_alias_lifecycle_init_upsert_delete_and_status() {
         [
             paper_jsonl_line(
                 "0704.0002",
-                &["math.CO", "cs.CG"],
+                ["math.CO", "cs.CG"],
                 REAL_ARXIV_PAPERS[1].0,
                 REAL_ARXIV_PAPERS[2].1,
             ),
             paper_jsonl_line(
                 "0704.0007",
-                &["quant-ph"],
+                ["quant-ph"],
                 REAL_ARXIV_PAPERS[2].0,
                 REAL_ARXIV_PAPERS[2].1,
             ),
@@ -427,13 +427,13 @@ async fn live_rebuild_preserves_adds_deletes_and_handles_three_shards() {
         [
             paper_jsonl_line(
                 "0704.0001",
-                &["hep-ph"],
+                ["hep-ph"],
                 REAL_ARXIV_PAPERS[0].0,
                 REAL_ARXIV_PAPERS[0].1,
             ),
             paper_jsonl_line(
                 "0704.0002",
-                &["math.CO"],
+                ["math.CO"],
                 REAL_ARXIV_PAPERS[1].0,
                 REAL_ARXIV_PAPERS[1].1,
             ),
@@ -444,7 +444,7 @@ async fn live_rebuild_preserves_adds_deletes_and_handles_three_shards() {
         "jsonl",
         [paper_jsonl_line(
             "0704.0007",
-            &["quant-ph"],
+            ["quant-ph"],
             REAL_ARXIV_PAPERS[2].0,
             REAL_ARXIV_PAPERS[2].1,
         )],
@@ -455,7 +455,7 @@ async fn live_rebuild_preserves_adds_deletes_and_handles_three_shards() {
         "jsonl",
         [paper_jsonl_line(
             "0704.0010",
-            &["math.CO"],
+            ["math.CO"],
             REAL_ARXIV_PAPERS[3].0,
             REAL_ARXIV_PAPERS[3].1,
         )],
