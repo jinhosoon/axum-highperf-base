@@ -164,23 +164,154 @@ pub struct BulkErrorDetail {
     pub reason: Option<String>,
 }
 
+/// Crate-private static-dispatch specification for streaming `_bulk` index and delete pipelines.
+pub(crate) trait BulkOp: Send + Sync + Copy + 'static {
+    type Entry: Clone + Send + 'static;
+
+    const STREAM_LABEL: &'static str;
+    const RETRY_LABEL: &'static str;
+    const ENDPOINT_LABEL: &'static str;
+    const LINE_LABEL: &'static str;
+    const WORKER_LABEL: &'static str;
+    const INITIAL_LINE_CAP: usize;
+
+    fn entry_id(entry: &Self::Entry) -> &str;
+    fn estimated_entry_bytes(entry: &Self::Entry) -> usize;
+    fn build_payload(entries: &[Self::Entry]) -> Result<Vec<u8>, PipelineError>;
+    fn parse_line(
+        trimmed: &str,
+        line_no: usize,
+        seen_ids: &mut HashSet<String>,
+    ) -> Result<Self::Entry, PipelineError>;
+    fn classify_item_outcome(result: &BulkItemResult, outcome: &mut BulkBatchOutcome) -> bool;
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct IndexBulkOp;
+
+impl BulkOp for IndexBulkOp {
+    type Entry = BulkDocEntry;
+
+    const STREAM_LABEL: &'static str = "ingestion";
+    const RETRY_LABEL: &'static str = "bulk";
+    const ENDPOINT_LABEL: &'static str = "_bulk";
+    const LINE_LABEL: &'static str = "JSONL line";
+    const WORKER_LABEL: &'static str = "bulk";
+    const INITIAL_LINE_CAP: usize = 4 * 1024;
+
+    fn entry_id(entry: &Self::Entry) -> &str {
+        &entry.id
+    }
+
+    fn estimated_entry_bytes(entry: &Self::Entry) -> usize {
+        entry.id.len() + entry.source_line.len() + 32
+    }
+
+    fn build_payload(entries: &[Self::Entry]) -> Result<Vec<u8>, PipelineError> {
+        build_ndjson_payload(entries)
+    }
+
+    fn parse_line(
+        trimmed: &str,
+        line_no: usize,
+        seen_ids: &mut HashSet<String>,
+    ) -> Result<Self::Entry, PipelineError> {
+        let raw_rec: RawArxivJsonlLine = serde_json::from_str(trimmed)
+            .map_err(|err| PipelineError::Validation(format!("line {line_no}: invalid JSON: {err}")))?;
+        let doc = raw_rec.into_document(line_no)?;
+        if !seen_ids.insert(doc.arxiv_id.clone()) {
+            return Err(PipelineError::Validation(format!(
+                "line {line_no}: duplicate arxiv_id '{}' in corpus stream",
+                doc.arxiv_id
+            )));
+        }
+        BulkDocEntry::from_paper(&doc)
+    }
+
+    fn classify_item_outcome(result: &BulkItemResult, outcome: &mut BulkBatchOutcome) -> bool {
+        if (200..300).contains(&result.status) {
+            match result.result.as_deref() {
+                Some("created") => outcome.created_docs += 1,
+                Some("updated") => outcome.updated_docs += 1,
+                None if result.status == 201 => outcome.created_docs += 1,
+                None => outcome.updated_docs += 1,
+                Some(_) => {}
+            }
+            return true;
+        }
+        false
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DeleteBulkOp;
+
+impl BulkOp for DeleteBulkOp {
+    type Entry = String;
+
+    const STREAM_LABEL: &'static str = "delete";
+    const RETRY_LABEL: &'static str = "bulk delete";
+    const ENDPOINT_LABEL: &'static str = "_bulk delete";
+    const LINE_LABEL: &'static str = "ID line";
+    const WORKER_LABEL: &'static str = "bulk delete";
+    const INITIAL_LINE_CAP: usize = 256;
+
+    fn entry_id(entry: &Self::Entry) -> &str {
+        entry.as_str()
+    }
+
+    fn estimated_entry_bytes(entry: &Self::Entry) -> usize {
+        entry.len() + 28
+    }
+
+    fn build_payload(entries: &[Self::Entry]) -> Result<Vec<u8>, PipelineError> {
+        build_delete_ndjson_payload(entries)
+    }
+
+    fn parse_line(
+        trimmed: &str,
+        line_no: usize,
+        seen_ids: &mut HashSet<String>,
+    ) -> Result<Self::Entry, PipelineError> {
+        let doc_id = crate::model::validate_doc_id(trimmed)
+            .map_err(|err| PipelineError::Validation(format!("line {line_no}: {err}")))?;
+        if !seen_ids.insert(doc_id.clone()) {
+            return Err(PipelineError::Validation(format!(
+                "line {line_no}: duplicate arxiv_id '{doc_id}' in ids file"
+            )));
+        }
+        Ok(doc_id)
+    }
+
+    fn classify_item_outcome(result: &BulkItemResult, outcome: &mut BulkBatchOutcome) -> bool {
+        if (200..300).contains(&result.status) && result.result.as_deref() != Some("not_found") {
+            outcome.deleted_docs += 1;
+            return true;
+        }
+        if result.status == 404 && result.result.as_deref() == Some("not_found") {
+            outcome.not_found_docs += 1;
+            return true;
+        }
+        false
+    }
+}
+
+/// Generic extracted retryable subset and outcome counters from a `_bulk` response.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BulkOpExtraction<E> {
+    pub retry_entries: Vec<E>,
+    pub outcome: BulkBatchOutcome,
+    pub first_doc_id: String,
+    pub first_status: u16,
+    pub first_reason: String,
+}
+
 /// Extracted retryable subset and outcome counters from a `_bulk` response.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RetryExtraction {
     pub retry_entries: Vec<BulkDocEntry>,
     pub created_docs: usize,
     pub updated_docs: usize,
-    pub first_doc_id: String,
-    pub first_status: u16,
-    pub first_reason: String,
-}
-
-/// Extracted outcome counters and retryable IDs from a `_bulk` delete response.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DeleteRetryExtraction {
-    pub retry_ids: Vec<String>,
-    pub deleted_docs: usize,
-    pub not_found_docs: usize,
     pub first_doc_id: String,
     pub first_status: u16,
     pub first_reason: String,
@@ -195,22 +326,16 @@ fn is_cluster_block_error(err: Option<&BulkErrorDetail>) -> bool {
     err.and_then(|e| e.error_type.as_deref()) == Some("cluster_block_exception")
 }
 
-/// Inspects an OpenSearch `_bulk` index response 1:1 against the submitted batch.
-///
-/// - `2xx` items succeed.
-/// - `403` items with `cluster_block_exception` fail immediately with [`PipelineError::WriteBlocked`] (never retried).
-/// - Other `403` items (e.g. `security_exception`) fail immediately with [`PipelineError::BulkPartialFailure`] (never retried).
-/// - `429` / `502` / `503` / `504` items are collected into `retry_entries` so only failed docs are retried.
-/// - Any non-retryable failure (e.g. `400 mapper_parsing_exception`) returns [`PipelineError::BulkPartialFailure`].
-pub fn extract_retryable_failures(
-    entries: &[BulkDocEntry],
+pub(crate) fn extract_bulk_outcomes<O: BulkOp>(
+    entries: &[O::Entry],
     resp: &BulkResponseBody,
-) -> Result<RetryExtraction, PipelineError> {
+) -> Result<BulkOpExtraction<O::Entry>, PipelineError> {
     if resp.items.len() != entries.len() {
         return Err(PipelineError::upstream(
             502,
             &format!(
-                "bulk response items length {} does not match submitted batch length {}",
+                "{} response items length {} does not match submitted batch length {}",
+                O::RETRY_LABEL,
                 resp.items.len(),
                 entries.len()
             ),
@@ -218,8 +343,7 @@ pub fn extract_retryable_failures(
     }
 
     let mut retry_entries = Vec::new();
-    let mut created_docs = 0usize;
-    let mut updated_docs = 0usize;
+    let mut outcome = BulkBatchOutcome::default();
     let mut first_retry_doc_id = String::new();
     let mut first_retry_status = 0u16;
     let mut first_retry_reason = String::new();
@@ -232,25 +356,18 @@ pub fn extract_retryable_failures(
         let Some(result) = item_map.values().next() else {
             return Err(PipelineError::upstream(
                 502,
-                "bulk response item missing action result object",
+                &format!("{} response item missing action result object", O::RETRY_LABEL),
             ));
         };
 
-        if (200..300).contains(&result.status) {
-            match result.result.as_deref() {
-                Some("created") => created_docs += 1,
-                Some("updated") => updated_docs += 1,
-                None if result.status == 201 => created_docs += 1,
-                None => updated_docs += 1,
-                Some(_) => {}
-            }
+        if O::classify_item_outcome(result, &mut outcome) {
             continue;
         }
 
         let doc_id = result
             ._id
             .clone()
-            .unwrap_or_else(|| entries[idx].id.clone());
+            .unwrap_or_else(|| O::entry_id(&entries[idx]).to_string());
         let raw_reason = result
             .error
             .as_ref()
@@ -288,108 +405,34 @@ pub fn extract_retryable_failures(
         });
     }
 
-    Ok(RetryExtraction {
+    Ok(BulkOpExtraction {
         retry_entries,
-        created_docs,
-        updated_docs,
+        outcome,
         first_doc_id: first_retry_doc_id,
         first_status: first_retry_status,
         first_reason: first_retry_reason,
     })
 }
 
-/// Inspects an OpenSearch `_bulk` delete response 1:1 against submitted IDs.
+/// Inspects an OpenSearch `_bulk` index response 1:1 against the submitted batch.
 ///
-/// - Only `404` with `result == "not_found"` counts as `not_found_docs`; missing index/alias `404` fails.
-/// - `403` fails immediately with [`PipelineError::WriteBlocked`] (never retried).
-pub(crate) fn extract_delete_failures(
-    ids: &[String],
+/// - `2xx` items succeed.
+/// - `403` items with `cluster_block_exception` fail immediately with [`PipelineError::WriteBlocked`] (never retried).
+/// - Other `403` items (e.g. `security_exception`) fail immediately with [`PipelineError::BulkPartialFailure`] (never retried).
+/// - `429` / `502` / `503` / `504` items are collected into `retry_entries` so only failed docs are retried.
+/// - Any non-retryable failure (e.g. `400 mapper_parsing_exception`) returns [`PipelineError::BulkPartialFailure`].
+pub fn extract_retryable_failures(
+    entries: &[BulkDocEntry],
     resp: &BulkResponseBody,
-) -> Result<DeleteRetryExtraction, PipelineError> {
-    if resp.items.len() != ids.len() {
-        return Err(PipelineError::upstream(
-            502,
-            &format!(
-                "bulk delete response items length {} does not match submitted batch length {}",
-                resp.items.len(),
-                ids.len()
-            ),
-        ));
-    }
-
-    let mut retry_ids = Vec::new();
-    let mut deleted_docs = 0usize;
-    let mut not_found_docs = 0usize;
-    let mut first_retry_doc_id = String::new();
-    let mut first_retry_status = 0u16;
-    let mut first_retry_reason = String::new();
-    let mut non_retryable_count = 0usize;
-    let mut first_fatal_doc_id = String::new();
-    let mut first_fatal_status = 0u16;
-    let mut first_fatal_reason = String::new();
-
-    for (idx, item_map) in resp.items.iter().enumerate() {
-        let Some(result) = item_map.values().next() else {
-            return Err(PipelineError::upstream(
-                502,
-                "bulk delete response item missing action result object",
-            ));
-        };
-
-        if (200..300).contains(&result.status) && result.result.as_deref() != Some("not_found") {
-            deleted_docs += 1;
-            continue;
-        }
-        if result.status == 404 && result.result.as_deref() == Some("not_found") {
-            not_found_docs += 1;
-            continue;
-        }
-
-        let doc_id = result._id.clone().unwrap_or_else(|| ids[idx].clone());
-        let raw_reason = result
-            .error
-            .as_ref()
-            .and_then(|e| e.reason.clone().or_else(|| e.error_type.clone()))
-            .unwrap_or_else(|| format!("HTTP status {}", result.status));
-        let reason = truncate_utf8_preview(&raw_reason, MAX_UPSTREAM_BODY_PREVIEW_BYTES);
-
-        if result.status == 403 && is_cluster_block_error(result.error.as_ref()) {
-            return Err(PipelineError::WriteBlocked { doc_id, reason });
-        }
-
-        if is_retryable_status(result.status) {
-            if first_retry_status == 0 {
-                first_retry_doc_id = doc_id;
-                first_retry_status = result.status;
-                first_retry_reason = reason;
-            }
-            retry_ids.push(ids[idx].clone());
-        } else {
-            non_retryable_count += 1;
-            if first_fatal_status == 0 {
-                first_fatal_doc_id = doc_id;
-                first_fatal_status = result.status;
-                first_fatal_reason = reason;
-            }
-        }
-    }
-
-    if non_retryable_count > 0 {
-        return Err(PipelineError::BulkPartialFailure {
-            failed_docs: non_retryable_count,
-            first_doc_id: first_fatal_doc_id,
-            first_status: first_fatal_status,
-            first_reason: first_fatal_reason,
-        });
-    }
-
-    Ok(DeleteRetryExtraction {
-        retry_ids,
-        deleted_docs,
-        not_found_docs,
-        first_doc_id: first_retry_doc_id,
-        first_status: first_retry_status,
-        first_reason: first_retry_reason,
+) -> Result<RetryExtraction, PipelineError> {
+    let extracted = extract_bulk_outcomes::<IndexBulkOp>(entries, resp)?;
+    Ok(RetryExtraction {
+        retry_entries: extracted.retry_entries,
+        created_docs: extracted.outcome.created_docs,
+        updated_docs: extracted.outcome.updated_docs,
+        first_doc_id: extracted.first_doc_id,
+        first_status: extracted.first_status,
+        first_reason: extracted.first_reason,
     })
 }
 
@@ -599,19 +642,30 @@ pub(crate) async fn ingest_batches_inner(
     path_ref: &Path,
     cfg: &BulkIngestConfig,
     require_alias: bool,
+    cancel_rx: watch::Receiver<bool>,
+) -> Result<(usize, usize, BulkBatchOutcome), PipelineError> {
+    stream_bulk_batches::<IndexBulkOp>(client, index, path_ref, cfg, require_alias, cancel_rx).await
+}
+
+pub(crate) async fn stream_bulk_batches<O: BulkOp>(
+    client: &OpenSearchClient,
+    target_index: &IndexName,
+    path_ref: &Path,
+    cfg: &BulkIngestConfig,
+    require_alias: bool,
     mut cancel_rx: watch::Receiver<bool>,
 ) -> Result<(usize, usize, BulkBatchOutcome), PipelineError> {
     let file = File::open(path_ref).await?;
     let mut reader = BufReader::with_capacity(64 * 1024, file);
-    let mut line_buf = Vec::with_capacity(4 * 1024);
+    let mut line_buf = Vec::with_capacity(O::INITIAL_LINE_CAP);
 
     let sem = Arc::new(Semaphore::new(cfg.max_in_flight_batches));
     let mut join_set: JoinSet<Result<BulkBatchOutcome, PipelineError>> = JoinSet::new();
 
     let mut seen_ids = HashSet::new();
-    let mut pending_batch: Vec<BulkDocEntry> = Vec::with_capacity(cfg.batch_docs);
+    let mut pending_batch: Vec<O::Entry> = Vec::with_capacity(cfg.batch_docs);
     let mut pending_bytes = 0usize;
-    let mut total_docs = 0usize;
+    let mut total_items = 0usize;
     let mut batches = 0usize;
     let mut outcome = BulkBatchOutcome::default();
     let mut line_no = 0usize;
@@ -619,9 +673,10 @@ pub(crate) async fn ingest_batches_inner(
 
     loop {
         if *cancel_rx.borrow() {
-            first_error = Some(PipelineError::Cancelled(
-                "ingestion cancelled by shutdown signal".into(),
-            ));
+            first_error = Some(PipelineError::Cancelled(format!(
+                "{} cancelled by shutdown signal",
+                O::STREAM_LABEL
+            )));
             break;
         }
 
@@ -637,7 +692,8 @@ pub(crate) async fn ingest_batches_inner(
 
         if line_buf.len() > MAX_JSONL_LINE_BYTES {
             first_error = Some(PipelineError::Validation(format!(
-                "line {line_no}: JSONL line exceeds maximum size ({MAX_JSONL_LINE_BYTES} bytes)"
+                "line {line_no}: {} exceeds maximum size ({MAX_JSONL_LINE_BYTES} bytes)",
+                O::LINE_LABEL
             )));
             break;
         }
@@ -646,7 +702,8 @@ pub(crate) async fn ingest_batches_inner(
             Ok(s) => s,
             Err(_) => {
                 first_error = Some(PipelineError::Validation(format!(
-                    "line {line_no}: JSONL line is not valid UTF-8"
+                    "line {line_no}: {} is not valid UTF-8",
+                    O::LINE_LABEL
                 )));
                 break;
             }
@@ -656,30 +713,7 @@ pub(crate) async fn ingest_batches_inner(
             continue;
         }
 
-        let raw_rec: RawArxivJsonlLine = match serde_json::from_str(trimmed) {
-            Ok(r) => r,
-            Err(err) => {
-                first_error = Some(PipelineError::Validation(format!(
-                    "line {line_no}: invalid JSON: {err}"
-                )));
-                break;
-            }
-        };
-        let doc = match raw_rec.into_document(line_no) {
-            Ok(d) => d,
-            Err(err) => {
-                first_error = Some(err);
-                break;
-            }
-        };
-        if !seen_ids.insert(doc.arxiv_id.clone()) {
-            first_error = Some(PipelineError::Validation(format!(
-                "line {line_no}: duplicate arxiv_id '{}' in corpus stream",
-                doc.arxiv_id
-            )));
-            break;
-        }
-        let entry = match BulkDocEntry::from_paper(&doc) {
+        let entry = match O::parse_line(trimmed, line_no, &mut seen_ids) {
             Ok(e) => e,
             Err(err) => {
                 first_error = Some(err);
@@ -687,56 +721,50 @@ pub(crate) async fn ingest_batches_inner(
             }
         };
 
-        let doc_ndjson_bytes = entry.id.len() + entry.source_line.len() + 32;
+        let entry_bytes = O::estimated_entry_bytes(&entry);
         if !pending_batch.is_empty()
             && (pending_batch.len() >= cfg.batch_docs
-                || pending_bytes + doc_ndjson_bytes > cfg.max_batch_bytes)
+                || pending_bytes + entry_bytes > cfg.max_batch_bytes)
         {
             let batch = std::mem::replace(&mut pending_batch, Vec::with_capacity(cfg.batch_docs));
             pending_bytes = 0;
             batches += 1;
             let target = BulkDispatchTarget {
                 client: client.clone(),
-                index: index.clone(),
+                index: target_index.clone(),
                 require_alias,
             };
-            if let Err(err) = spawn_bulk_batch(
-                &sem,
-                &mut join_set,
-                target,
-                batch,
-                cfg,
-                &mut cancel_rx,
-            )
-            .await
+            if let Err(err) =
+                spawn_bulk_batch::<O>(&sem, &mut join_set, target, batch, cfg, &mut cancel_rx).await
             {
                 first_error = Some(err);
                 break;
             }
-            if let Err(err) = reap_finished_tasks(&mut join_set, &mut outcome) {
+            if let Err(err) = reap_finished_tasks::<O>(&mut join_set, &mut outcome) {
                 first_error = Some(err);
                 break;
             }
         }
 
-        pending_bytes += doc_ndjson_bytes;
+        pending_bytes += entry_bytes;
         pending_batch.push(entry);
-        total_docs += 1;
+        total_items += 1;
     }
 
     if first_error.is_none() && !pending_batch.is_empty() {
         if *cancel_rx.borrow() {
-            first_error = Some(PipelineError::Cancelled(
-                "ingestion cancelled before flushing final pending batch".into(),
-            ));
+            first_error = Some(PipelineError::Cancelled(format!(
+                "{} cancelled before flushing final pending batch",
+                O::STREAM_LABEL
+            )));
         } else {
             batches += 1;
             let target = BulkDispatchTarget {
                 client: client.clone(),
-                index: index.clone(),
+                index: target_index.clone(),
                 require_alias,
             };
-            if let Err(err) = spawn_bulk_batch(
+            if let Err(err) = spawn_bulk_batch::<O>(
                 &sem,
                 &mut join_set,
                 target,
@@ -753,7 +781,7 @@ pub(crate) async fn ingest_batches_inner(
 
     // Always wait for already-spawned in-flight requests/permits to finish before returning.
     while let Some(res) = join_set.join_next().await {
-        match map_join_result(res) {
+        match map_join_result::<O>(res) {
             Ok(batch_out) => outcome.add_assign(batch_out),
             Err(err) => {
                 if first_error.is_none() {
@@ -767,7 +795,7 @@ pub(crate) async fn ingest_batches_inner(
         return Err(err);
     }
 
-    Ok((total_docs, batches, outcome))
+    Ok((total_items, batches, outcome))
 }
 
 pub(crate) async fn wait_for_cancel(rx: &mut watch::Receiver<bool>) {
@@ -787,25 +815,27 @@ struct BulkDispatchTarget {
     require_alias: bool,
 }
 
-async fn spawn_bulk_batch(
+async fn spawn_bulk_batch<O: BulkOp>(
     sem: &Arc<Semaphore>,
     join_set: &mut JoinSet<Result<BulkBatchOutcome, PipelineError>>,
     target: BulkDispatchTarget,
-    batch: Vec<BulkDocEntry>,
+    batch: Vec<O::Entry>,
     cfg: &BulkIngestConfig,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), PipelineError> {
     if *cancel_rx.borrow() {
-        return Err(PipelineError::Cancelled(
-            "ingestion cancelled before acquiring permit".into(),
-        ));
+        return Err(PipelineError::Cancelled(format!(
+            "{} cancelled before acquiring permit",
+            O::STREAM_LABEL
+        )));
     }
 
     let permit = tokio::select! {
         () = wait_for_cancel(cancel_rx) => {
-            return Err(PipelineError::Cancelled(
-                "ingestion cancelled while waiting for bulk concurrency permit".into(),
-            ));
+            return Err(PipelineError::Cancelled(format!(
+                "{} cancelled while waiting for bulk concurrency permit",
+                O::STREAM_LABEL
+            )));
         }
         res = sem.clone().acquire_owned() => {
             res.map_err(|_| PipelineError::Config("bulk concurrency semaphore closed".into()))?
@@ -820,7 +850,7 @@ async fn spawn_bulk_batch(
         let _permit = permit;
         target
             .client
-            .send_bulk_with_retry_cancel_opts(
+            .send_bulk_op_with_retry_cancel::<O>(
                 &target.index,
                 batch,
                 target.require_alias,
@@ -833,23 +863,24 @@ async fn spawn_bulk_batch(
     Ok(())
 }
 
-fn reap_finished_tasks(
+fn reap_finished_tasks<O: BulkOp>(
     join_set: &mut JoinSet<Result<BulkBatchOutcome, PipelineError>>,
     outcome: &mut BulkBatchOutcome,
 ) -> Result<(), PipelineError> {
     while let Some(res) = join_set.try_join_next() {
-        outcome.add_assign(map_join_result(res)?);
+        outcome.add_assign(map_join_result::<O>(res)?);
     }
     Ok(())
 }
 
-fn map_join_result(
+fn map_join_result<O: BulkOp>(
     res: Result<Result<BulkBatchOutcome, PipelineError>, tokio::task::JoinError>,
 ) -> Result<BulkBatchOutcome, PipelineError> {
     match res {
         Ok(inner) => inner,
         Err(join_err) => Err(PipelineError::Config(format!(
-            "bulk worker task failed: {join_err}"
+            "{} worker task failed: {join_err}",
+            O::WORKER_LABEL
         ))),
     }
 }
