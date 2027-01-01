@@ -81,6 +81,11 @@ struct RebuildMockState {
     bulk_calls: usize,
     unlock_ack_override: Option<Value>,
     unlock_unack_remaining: usize,
+    swap_unack: bool,
+    add_alias_unack: bool,
+    pending_tasks_missing_array: bool,
+    start_reindex_empty_task: bool,
+    stats_missing_max_seq_no: bool,
 }
 
 impl RebuildMockState {
@@ -168,12 +173,13 @@ async fn handle_post_aliases(
     let is_swap = actions.iter().any(|a| a.get("remove").is_some());
 
     if is_swap {
-        let (status, applies_anyway, delay_ms, notify) = {
+        let (status, swap_unack, applies_anyway, delay_ms, notify) = {
             let mut s = state.lock().await;
             s.swap_calls += 1;
             let status = s.swap_status;
+            let swap_unack = s.swap_unack;
             let applies_anyway = s.swap_applies_despite_error;
-            if status == 200 || applies_anyway {
+            if !swap_unack && (status == 200 || applies_anyway) {
                 for act in &actions {
                     if let Some(rm) = act.get("remove") {
                         let a = rm["alias"].as_str().unwrap();
@@ -193,7 +199,7 @@ async fn handle_post_aliases(
                 }
                 s.swapped = true;
             }
-            (status, applies_anyway, s.swap_delay_ms, s.swap_started.clone())
+            (status, swap_unack, applies_anyway, s.swap_delay_ms, s.swap_started.clone())
         };
         if let Some(n) = notify {
             n.notify_one();
@@ -202,6 +208,9 @@ async fn handle_post_aliases(
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
         }
         let _ = applies_anyway;
+        if swap_unack {
+            return (StatusCode::OK, Json(json!({ "acknowledged": false }))).into_response();
+        }
         return match status {
             200 => (StatusCode::OK, Json(json!({ "acknowledged": true }))).into_response(),
             code => (
@@ -213,10 +222,10 @@ async fn handle_post_aliases(
     }
 
     // add_alias path (init)
-    let (status, timeout_ms, applies_anyway) = {
+    let (status, add_alias_unack, timeout_ms, applies_anyway) = {
         let mut s = state.lock().await;
         s.add_alias_called = true;
-        if s.add_alias_status == 200 || s.add_alias_applies_despite_error {
+        if !s.add_alias_unack && (s.add_alias_status == 200 || s.add_alias_applies_despite_error) {
             for act in &actions {
                 if let Some(add) = act.get("add") {
                     let a = add["alias"].as_str().unwrap();
@@ -227,6 +236,7 @@ async fn handle_post_aliases(
         }
         (
             s.add_alias_status,
+            s.add_alias_unack,
             s.add_alias_timeout_ms,
             s.add_alias_applies_despite_error,
         )
@@ -234,6 +244,9 @@ async fn handle_post_aliases(
     let _ = applies_anyway;
     if timeout_ms > 0 {
         tokio::time::sleep(Duration::from_millis(timeout_ms)).await;
+    }
+    if add_alias_unack {
+        return (StatusCode::OK, Json(json!({ "acknowledged": false }))).into_response();
     }
     if status == 200 {
         (StatusCode::OK, Json(json!({ "acknowledged": true }))).into_response()
@@ -393,10 +406,12 @@ async fn handle_stats(
     }
     let mut shards = serde_json::Map::new();
     for (&shard_id, &max_seq_no) in &s.seq_nos {
-        shards.insert(
-            shard_id.to_string(),
-            json!([{ "routing": { "primary": true }, "seq_no": { "max_seq_no": max_seq_no } }]),
-        );
+        let entry = if s.stats_missing_max_seq_no {
+            json!([{ "routing": { "primary": true } }])
+        } else {
+            json!([{ "routing": { "primary": true }, "seq_no": { "max_seq_no": max_seq_no } }])
+        };
+        shards.insert(shard_id.to_string(), entry);
     }
     (
         StatusCode::OK,
@@ -420,6 +435,9 @@ async fn handle_start_reindex(
             Json(json!({ "error": "reindex_start_failed" })),
         )
             .into_response();
+    }
+    if s.start_reindex_empty_task {
+        return (StatusCode::OK, Json(json!({ "task": "   " }))).into_response();
     }
     let count = s.indices.get(&src).copied().unwrap_or(0);
     s.indices.insert(dest, count);
@@ -516,6 +534,9 @@ async fn handle_pending_tasks(
     let s = state.lock().await;
     if s.pending_tasks_500 {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "boom" }))).into_response();
+    }
+    if s.pending_tasks_missing_array {
+        return (StatusCode::OK, Json(json!({}))).into_response();
     }
     let tasks = if s.pending_alias_task {
         json!([{ "source": "index-aliases" }])
@@ -1226,5 +1247,89 @@ async fn unlock_index_write_and_rebuild_cleanup_reject_and_retry_unacknowledged(
         assert_eq!(st.unlock_calls, 3);
         assert!(!st.write_blocked);
     }
+    h.abort();
+}
+
+#[tokio::test]
+async fn client_and_lifecycle_fail_closed_on_malformed_or_unacknowledged_responses() {
+    let alias = IndexName::try_new("papers").unwrap();
+    let old_idx = IndexName::try_new("papers-old").unwrap();
+    let new_idx = IndexName::try_new("papers-new").unwrap();
+    let jsonl = write_one_paper();
+
+    // 1. Blank refresh_interval rejected before sending HTTP
+    let s1 = Arc::new(Mutex::new(RebuildMockState::seeded(1)));
+    let (addr, h) = spawn_rebuild_mock(s1.clone()).await;
+    let client = make_client(addr, 5000);
+    assert!(matches!(
+        client.set_refresh_interval(&old_idx, "   ").await,
+        Err(PipelineError::Validation(_))
+    ));
+
+    // 2. Malformed /_cluster/pending_tasks (missing `tasks`) -> 502 and unlock refused
+    {
+        let mut st = s1.lock().await;
+        st.write_blocked = true;
+        st.pending_tasks_missing_array = true;
+    }
+    assert!(matches!(
+        client.has_pending_alias_tasks().await,
+        Err(PipelineError::UpstreamStatus { status: 502, .. })
+    ));
+    assert!(unlock_alias_write(&client, &alias).await.is_err());
+    assert!(s1.lock().await.write_blocked);
+
+    // 3. Empty _reindex task id -> 502
+    s1.lock().await.start_reindex_empty_task = true;
+    assert!(matches!(
+        client.start_reindex_async(&old_idx, &new_idx).await,
+        Err(PipelineError::UpstreamStatus { status: 502, .. })
+    ));
+
+    // 4. Primary shard missing seq_no.max_seq_no -> 502
+    s1.lock().await.stats_missing_max_seq_no = true;
+    assert!(matches!(
+        client.get_primary_max_seq_nos(&old_idx).await,
+        Err(PipelineError::UpstreamStatus { status: 502, .. })
+    ));
+    h.abort();
+
+    // 5. Swap returning HTTP 200 acknowledged=false -> Uncertain, old index stays LOCKED
+    let s2 = Arc::new(Mutex::new(RebuildMockState::seeded(1)));
+    s2.lock().await.swap_unack = true;
+    let (addr, h) = spawn_rebuild_mock(s2.clone()).await;
+    let (_tx, rx) = watch::channel(false);
+    let swap_err = rebuild_alias_with_poll(
+        &make_client(addr, 5000),
+        &alias,
+        rx,
+        Duration::from_millis(10),
+    )
+    .await
+    .unwrap_err();
+    assert!(swap_err.to_string().contains("unlock"), "{swap_err}");
+    assert_eq!(s2.lock().await.swap_calls, 1);
+    assert!(s2.lock().await.write_blocked, "unacknowledged swap must keep old locked");
+    h.abort();
+
+    // 6. add_alias returning HTTP 200 acknowledged=false -> error pointing to leftover index (no DELETE)
+    let s3 = Arc::new(Mutex::new(RebuildMockState::default()));
+    s3.lock().await.add_alias_unack = true;
+    let (addr, h) = spawn_rebuild_mock(s3).await;
+    let (_tx, rx) = watch::channel(false);
+    let add_err = init_alias_from_file(
+        &make_client(addr, 5000),
+        &alias,
+        &jsonl,
+        1,
+        0,
+        &BulkIngestConfig::default(),
+        rx,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(add_err.contains("status"), "{add_err}");
+    assert!(!add_err.contains("DELETE"), "{add_err}");
     h.abort();
 }
