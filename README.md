@@ -58,27 +58,7 @@ curl "http://localhost:8080/api/items/search?q=container&limit=5"
 
 ## 아키텍처
 
-```mermaid
-flowchart LR
-    client["사용자 / 다른 서버"]
-    subgraph server["rust-api (프로세스 하나)"]
-        rest["REST API"]
-        grpc["gRPC API (선택)"]
-        guard["인증 · 과부하 차단"]
-        core["search-core<br/>역색인 + BM25<br/>(메모리 저장)"]
-        rest --> guard
-        grpc --> guard
-        guard --> core
-    end
-    client -->|HTTP| rest
-    client -->|HTTP/2| grpc
-
-    subgraph pipeline["opensearch-pipeline (별도 명령줄 도구)"]
-        cli["색인 만들기 · 교체<br/>문서 추가 · 삭제 · 검색"]
-    end
-    file["JSONL 파일"] --> cli
-    cli --> os[("OpenSearch")]
-```
+![검색 서버, OpenSearch 색인 도구, 자동 배포의 전체 구조](docs/images/architecture.svg)
 
 `rust-api`와 `opensearch-pipeline`은 아직 서로 연결되어 있지 않습니다. 두 검색 엔진은 각각 독립적으로 동작합니다.
 
@@ -482,19 +462,6 @@ curl http://localhost:8080/internal/probe
 2. GitHub Actions가 Docker 이미지를 빌드하여 GHCR에 Push
 3. `k8s/deployment.yaml`의 이미지 태그를 자동 업데이트
 4. Argo CD가 변경을 감지하고 Kubernetes 클러스터에 Sync
-
-```mermaid
-flowchart LR
-    dev["개발자"] -->|PR 머지| repo["GitHub main"]
-    repo --> ci["GitHub Actions<br/>검사 · 테스트 · 이미지 빌드"]
-    ci -->|이미지 저장| ghcr["GHCR"]
-    ci -->|이미지 태그 갱신| manifest["k8s/deployment.yaml"]
-    manifest -->|변경 감지| argo["Argo CD"]
-    argo -->|자동 반영| pods["rust-api Pod 2~10개"]
-    ghcr -->|이미지 내려받기| pods
-    hpa["HPA<br/>CPU 50% 기준"] -->|개수 조절| pods
-    svc["Service (ClusterIP)"] --> pods
-```
 
 ### Argo CD 실시간 배포 검증 화면 (Arch Linux `kind` 클러스터)
 
