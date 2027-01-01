@@ -127,6 +127,22 @@ struct ShardsMeta {
     failed: u64,
 }
 
+#[derive(Deserialize)]
+struct AckResp {
+    #[serde(default)]
+    acknowledged: bool,
+}
+
+fn ensure_acknowledged(op: &str, index: &IndexName, resp: AckResp) -> Result<(), PipelineError> {
+    if !resp.acknowledged {
+        return Err(PipelineError::upstream(
+            502,
+            &format!("{op} on '{index}' was not acknowledged"),
+        ));
+    }
+    Ok(())
+}
+
 /// Reusable async OpenSearch HTTP client wrapping a pooled `reqwest::Client`.
 #[derive(Clone, Debug)]
 pub struct OpenSearchClient {
@@ -484,10 +500,10 @@ impl OpenSearchClient {
     /// are typically applied by cluster disk watermarks or operators for other reasons.
     pub async fn unlock_index_write(&self, index: &IndexName) -> Result<(), PipelineError> {
         let body = json!({ "index": { "blocks": { "write": false } } });
-        let _: serde_json::Value = self
+        let resp: AckResp = self
             .send_json(Method::PUT, &format!("/{index}/_settings"), Some(&body))
             .await?;
-        Ok(())
+        ensure_acknowledged("unlock index write", index, resp)
     }
 
     /// Lists currently running `*reindex` tasks (`GET /_tasks?actions=*reindex&detailed=true`).
@@ -565,10 +581,10 @@ impl OpenSearchClient {
             ));
         }
         let body = json!({ "index": { "refresh_interval": clean } });
-        let _: serde_json::Value = self
+        let resp: AckResp = self
             .send_json(Method::PUT, &format!("/{index}/_settings"), Some(&body))
             .await?;
-        Ok(())
+        ensure_acknowledged(&format!("set refresh_interval='{clean}'"), index, resp)
     }
 
     /// Triggers an explicit index refresh (`POST /{index}/_refresh`) making bulk docs searchable.

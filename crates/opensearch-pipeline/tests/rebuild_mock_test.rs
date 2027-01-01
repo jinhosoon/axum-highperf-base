@@ -79,6 +79,8 @@ struct RebuildMockState {
     bulk_security_403_http: bool,
     bulk_security_403_item: bool,
     bulk_calls: usize,
+    unlock_ack_override: Option<Value>,
+    unlock_unack_remaining: usize,
 }
 
 impl RebuildMockState {
@@ -340,13 +342,20 @@ async fn handle_put_settings(
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
     let mut s = state.lock().await;
+    if let Some(override_body) = s.unlock_ack_override.clone() {
+        return Json(override_body);
+    }
     if let Some(iv) = body["index"]["refresh_interval"].as_str() {
         s.refresh_interval = iv.to_string();
     }
     if let Some(w) = body["index"]["blocks"]["write"].as_bool() {
         if !w {
-            s.write_blocked = false;
             s.unlock_calls += 1;
+            if s.unlock_unack_remaining > 0 {
+                s.unlock_unack_remaining -= 1;
+                return Json(json!({ "acknowledged": false }));
+            }
+            s.write_blocked = false;
         }
     }
     Json(json!({ "acknowledged": true }))
@@ -1170,4 +1179,52 @@ async fn cancel_during_final_task_poll_aborts_before_swap_and_unlock_rejects_tas
         );
         h.abort();
     }
+}
+
+#[tokio::test]
+async fn unlock_index_write_and_rebuild_cleanup_reject_and_retry_unacknowledged() {
+    let alias = IndexName::try_new("papers").unwrap();
+    let old_idx = IndexName::try_new("papers-old").unwrap();
+
+    // Direct unlock_index_write rejects acknowledged=false and missing acknowledged
+    let s1 = Arc::new(Mutex::new(RebuildMockState::seeded(1)));
+    let (addr, h) = spawn_rebuild_mock(s1.clone()).await;
+    let client = make_client(addr, 5000);
+    for body in [json!({ "acknowledged": false }), json!({})] {
+        s1.lock().await.unlock_ack_override = Some(body.clone());
+        let err = client
+            .unlock_index_write(&old_idx)
+            .await
+            .expect_err(&format!("expected error for {body}"));
+        assert!(
+            matches!(err, PipelineError::UpstreamStatus { status: 502, .. }),
+            "expected 502 UpstreamStatus for {body}, got {err:?}"
+        );
+    }
+    h.abort();
+
+    // Rebuild failure cleanup retries unacknowledged unlocks and succeeds on 3rd attempt
+    let s2 = Arc::new(Mutex::new(RebuildMockState::seeded(1)));
+    {
+        let mut st = s2.lock().await;
+        st.poll_version_conflicts = 1;
+        st.unlock_unack_remaining = 2;
+    }
+    let (addr, h) = spawn_rebuild_mock(s2.clone()).await;
+    let (_tx, rx) = watch::channel(false);
+    let err = rebuild_alias_with_poll(
+        &make_client(addr, 5000),
+        &alias,
+        rx,
+        Duration::from_millis(10),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("version_conflict"), "{err}");
+    {
+        let st = s2.lock().await;
+        assert_eq!(st.unlock_calls, 3);
+        assert!(!st.write_blocked);
+    }
+    h.abort();
 }

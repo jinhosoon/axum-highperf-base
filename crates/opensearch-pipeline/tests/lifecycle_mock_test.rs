@@ -45,6 +45,8 @@ struct LifecycleMockState {
     did_fail_delete_429: bool,
     head_index_calls: usize,
     put_index_calls: usize,
+    settings_ack_override: Option<Value>,
+    restore_unack_remaining: usize,
 }
 
 async fn spawn_lifecycle_mock(
@@ -193,6 +195,9 @@ async fn handle_put_settings(
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
     let mut s = state.lock().await;
+    if let Some(override_body) = s.settings_ack_override.clone() {
+        return (StatusCode::OK, Json(override_body)).into_response();
+    }
     if let Some(iv) = body["index"]["refresh_interval"].as_str() {
         s.refresh_intervals.push((index, iv.to_string()));
         if iv == "1s" && s.fail_restore_1s {
@@ -201,6 +206,10 @@ async fn handle_put_settings(
                 Json(json!({ "error": "simulated_restore_failure" })),
             )
                 .into_response();
+        }
+        if iv == "1s" && s.restore_unack_remaining > 0 {
+            s.restore_unack_remaining -= 1;
+            return (StatusCode::OK, Json(json!({ "acknowledged": false }))).into_response();
         }
     }
     (StatusCode::OK, Json(json!({ "acknowledged": true }))).into_response()
@@ -949,4 +958,66 @@ async fn cli_init_writerless_fifo_exits_on_sigint_without_creating_index() {
 #[tokio::test]
 async fn cli_init_writerless_fifo_exits_on_sigterm_without_creating_index() {
     assert_init_writerless_fifo_exits_on_signal("TERM").await;
+}
+
+#[tokio::test]
+async fn set_refresh_interval_and_restore_reject_and_retry_unacknowledged() {
+    let state = Arc::new(Mutex::new(LifecycleMockState::default()));
+    let (addr, handle) = spawn_lifecycle_mock(state.clone()).await;
+    let client = common::make_client(addr, None);
+    let idx = IndexName::try_new("raw_ack").unwrap();
+    state
+        .lock()
+        .await
+        .indices
+        .insert("raw_ack".into(), HashMap::new());
+
+    // acknowledged=false and missing acknowledged must fail
+    for body in [json!({ "acknowledged": false }), json!({})] {
+        state.lock().await.settings_ack_override = Some(body.clone());
+        let err = client
+            .set_refresh_interval(&idx, "1s")
+            .await
+            .expect_err(&format!("expected error for {body}"));
+        assert!(
+            matches!(err, PipelineError::UpstreamStatus { status: 502, .. }),
+            "expected 502 UpstreamStatus for {body}, got {err:?}"
+        );
+    }
+    state.lock().await.settings_ack_override = None;
+
+    // 2 unacknowledged restores followed by ack=true -> retries and succeeds
+    let jsonl = write_papers_jsonl(1, "ack_retry");
+    state.lock().await.restore_unack_remaining = 2;
+    ingest_jsonl_file(&client, &idx, &jsonl, &BulkIngestConfig::default())
+        .await
+        .expect("restore should succeed on 3rd attempt after 2 unacknowledged responses");
+    let restore_attempts = state
+        .lock()
+        .await
+        .refresh_intervals
+        .iter()
+        .filter(|(name, iv)| name == "raw_ack" && iv == "1s")
+        .count();
+    assert_eq!(restore_attempts, 3);
+
+    // 3 unacknowledged restores -> fails after 3 attempts with manual recovery command
+    state.lock().await.refresh_intervals.clear();
+    state.lock().await.restore_unack_remaining = 5;
+    let err = ingest_jsonl_file(&client, &idx, &jsonl, &BulkIngestConfig::default())
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("raw_ack"), "missing index name: {msg}");
+    assert!(msg.contains("_settings"), "missing recovery hint: {msg}");
+    let failed_attempts = state
+        .lock()
+        .await
+        .refresh_intervals
+        .iter()
+        .filter(|(name, iv)| name == "raw_ack" && iv == "1s")
+        .count();
+    assert_eq!(failed_attempts, 3);
+
+    handle.abort();
 }
