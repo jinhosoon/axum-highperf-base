@@ -879,7 +879,7 @@ async fn assert_init_writerless_fifo_exits_on_signal(sig: &str) {
     .env_remove("OPENSEARCH_PASSWORD")
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
-    let child = common::fifo::ChildGuard::spawn(&mut cmd);
+    let child = test_support::child::ChildGuard::spawn(&mut cmd);
 
     // Wait until HEAD /{alias} completes (init is now entering pre-check File::open on the FIFO).
     for _ in 0..100 {

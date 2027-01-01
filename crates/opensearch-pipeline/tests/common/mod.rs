@@ -18,8 +18,7 @@ pub fn make_client(addr: SocketAddr, timeout_ms: Option<u64>) -> OpenSearchClien
 pub mod fifo {
     use std::ops::Deref;
     use std::path::{Path, PathBuf};
-    use std::process::{Child, Command, Output};
-    use std::time::Duration;
+    use std::process::Command;
 
     /// RAII named pipe (FIFO) removed automatically on drop.
     pub struct TestFifo(PathBuf);
@@ -59,52 +58,6 @@ pub mod fifo {
     impl Drop for TestFifo {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
-        }
-    }
-
-    /// RAII child process guard that kills and reaps the child if dropped before exiting.
-    pub struct ChildGuard(Option<Child>);
-
-    impl ChildGuard {
-        pub fn spawn(cmd: &mut Command) -> Self {
-            Self(Some(cmd.spawn().expect("spawn test child process")))
-        }
-
-        pub async fn send_signal_and_wait_exit(
-            mut self,
-            sig: &str,
-            timeout: Duration,
-            context: &str,
-        ) -> Output {
-            let child = self.0.as_mut().expect("child still owned");
-            let pid = child.id().to_string();
-            let kill_status = Command::new("kill")
-                .args(["-s", sig, &pid])
-                .status()
-                .expect("send signal to child");
-            assert!(kill_status.success(), "kill -s {sig} {pid} failed");
-
-            let deadline = tokio::time::Instant::now() + timeout;
-            while tokio::time::Instant::now() < deadline {
-                if child.try_wait().expect("try_wait child").is_some() {
-                    let exited = self.0.take().expect("child still owned");
-                    return exited.wait_with_output().expect("collect child output");
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-            panic!(
-                "{context} did not exit within {}s after SIG{sig}",
-                timeout.as_secs()
-            );
-        }
-    }
-
-    impl Drop for ChildGuard {
-        fn drop(&mut self) {
-            if let Some(mut child) = self.0.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
         }
     }
 }
