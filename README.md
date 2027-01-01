@@ -1,6 +1,9 @@
-# axum-highperf-base (Rust REST · gRPC & In-Memory BM25 Search Engine)
+# axum-highperf-base
 
-> 대규모 과학 문헌·LM 근거 탐색을 위한 초경량 Rust 검색 엔진 코어 & 서빙 백엔드 — 외부 검색 크레이트·DB 의존성 없는 역색인(Okapi BM25 Top-K) + `Arc<Item>` 64-Shard `RwLock` + CAS RIF 백프레셔 + `tonic` gRPC 스트리밍 + Nix Flake + Argo CD GitOps
+Rust로 직접 만든 **검색 엔진과 API 서버**입니다.
+검색 핵심(역색인과 BM25 순위 계산)은 외부 검색 라이브러리나 DB 없이 구현했고, 제목과 본문이 있는 글을 REST나 gRPC로 저장하고 검색할 수 있습니다. 더 큰 규모의 색인을 운영하기 위한 OpenSearch 파이프라인도 별도로 개발하고 있습니다.
+
+성능은 실제 arXiv 논문 20만 건으로 시험했습니다.
 
 ![Rust](https://img.shields.io/badge/Rust-000000?style=for-the-badge&logo=rust&logoColor=white)
 ![Axum](https://img.shields.io/badge/Axum-0.8-orange?style=for-the-badge)
@@ -8,6 +11,50 @@
 ![Docker](https://img.shields.io/badge/Docker-2496ED?style=for-the-badge&logo=docker&logoColor=white)
 ![Kubernetes](https://img.shields.io/badge/Kubernetes-326CE5?style=for-the-badge&logo=kubernetes&logoColor=white)
 ![Argo CD](https://img.shields.io/badge/Argo_CD-EF7B4D?style=for-the-badge&logo=argo&logoColor=white)
+
+## 한눈에 보기
+
+| 지금 되는 것 | 아직 안 되는 것 |
+|---|---|
+| 키워드 검색(BM25), 글 추가·수정·삭제 | 의미로 찾는 벡터 검색 |
+| REST와 gRPC를 한 서버에서 제공 | 재시작해도 남는 저장(지금은 메모리에만 저장) |
+| 과부하 시 요청을 거절해 서버 보호 | 여러 서버 사이의 데이터 일치 |
+| OpenSearch 색인 만들기, 추가·삭제, 교체 명령 | 검색 결과의 정확도 평가 |
+| GitHub Actions와 Argo CD로 Kubernetes에 자동 배포 | 한국어 형태소 분석(조사가 붙은 단어는 그대로 입력해야 찾음) |
+
+**논문 20만 건으로 측정한 결과** (PC 1대, 서버 4코어, 동시 연결 16개, 7회 중앙값)
+
+| 항목 | 결과 |
+|---|---|
+| 검색 처리량 | 검색어에 따라 초당 **3,684 ~ 20,786건** |
+| 가장 느린 1%의 응답 시간(p99) | **1.44 ~ 6.99 ms** |
+| 20만 건을 읽고 검색 준비까지 | **4.9초** |
+| 색인 직후 메모리 | 약 **390 MB** |
+
+*(위 표 제목의 "7회 중앙값"은 검색 처리량과 p99에만 해당하며, 기동·적재 시간과 메모리는 7회 중앙값 표 위 목록의 단일 측정값입니다.)*
+
+측정 방법과 한계는 [상세 벤치마크](#200000건-실제-arxiv-논문arxiv-200kjsonl-186-mb-단일-프로세스-코어-고정-실측-step-1-b-b7f31b1)에 적었습니다.
+
+## 바로 실행해 보기
+
+Docker만 있으면 됩니다. 아래 설정은 인증 없이 쓰기를 허용하므로 내 컴퓨터에서만 사용하세요.
+
+```bash
+docker run --rm -p 127.0.0.1:8080:8080 -e ALLOW_UNAUTHENTICATED_WRITES=1 \
+  ghcr.io/jinhosoon/axum-highperf-base:1cea260
+```
+
+다른 터미널에서 글을 하나 넣고 검색합니다.
+
+```bash
+curl -X POST http://localhost:8080/api/items \
+  -H "Content-Type: application/json" \
+  -d '{"title": "Getting started with Docker", "content": "Run containers on your laptop and publish ports"}'
+
+curl "http://localhost:8080/api/items/search?q=container&limit=5"
+```
+
+소스에서 빌드하는 방법은 [빠른 시작](#빠른-시작)을 보세요.
 
 ## 아키텍처
 
@@ -268,8 +315,8 @@ docker run -e API_KEY=<YOUR_SECRET> -p 8080:8080 rust-api
 | `rust-api` | `ALLOWED_ORIGINS` | *(미설정 시 로컬 기본 오리진)* | 허용할 CORS Origin 목록 (쉼표 구분) |
 | `rust-api` / `grpc-service` | `API_KEY` | *(미설정 시 `DenyAll`)* | REST(`POST`/`PUT`/`DELETE`) 및 gRPC(`CreateItem`/`DeleteItem`) 쓰기 보호 키 (**루프백 예외 없음**; 설정 시 항상 `ALLOW_UNAUTHENTICATED_WRITES`보다 우선) |
 | `rust-api` / `grpc-service` | `ALLOW_UNAUTHENTICATED_WRITES` | `false` | `API_KEY` 미설정 상태에서 `1`/`true` 명시 시에만 무인증 쓰기 허용 (`AllowAll` + 기동 `WARN` 로그) |
-| `rust-api` | `MAX_CONCURRENCY` | `1024` | REST + gRPC **공유** RIF 백프레셔 임계치 (`503` / `RESOURCE_EXHAUSTED`, `Semaphore::MAX_PERMITS` 상한 검증) |
-| `rust-api` | `MAX_IN_MEMORY_ITEMS` | `50000` | 검색 엔진 최대 저장 항목 수 (20만 건 적재 시 `250000` 등 지정; 기본 K8s `128Mi` 메모리 제한 초과) |
+| `rust-api` / `grpc-service` | `MAX_CONCURRENCY` | `1024` | REST + gRPC **공유**(단독 실행 시 gRPC 전용) RIF 백프레셔 임계치 (`503` / `RESOURCE_EXHAUSTED`, `Semaphore::MAX_PERMITS` 상한 검증) |
+| `rust-api` / `grpc-service` | `MAX_IN_MEMORY_ITEMS` | `50000` | 검색 엔진 최대 저장 항목 수 (20만 건 적재 시 `250000` 등 지정; 기본 K8s `128Mi` 메모리 제한 초과) |
 | `rust-api` | `INITIAL_CORPUS_JSONL` | *(미설정 시 비활성화)* | 기동 시 백그라운드 스트리밍 적재할 JSONL(`{"arxiv_id"?: "...","title","content"}`) 경로 (`128 KiB` 라인 캡; 결정론적 `UUID v5`, 중복 ID 거부, 완료 전 쓰기 차단·실패 시 `exit 1`) |
 | `rust-api` | `GRPC_HOST` / `GRPC_PORT` | `HOST` / *(미설정 시 비활성화)* | `GRPC_PORT`(예: `50051`) 설정 시 단일 프로세스 안에서 동일 인덱스·`LoadTracker`를 공유하는 gRPC 리스너 동시 기동 |
 | `rust-api` / `grpc-service` | `GRPC_MAX_CONNECTIONS` | `32` | gRPC 전역 최대 동시 TCP 연결 수 `C` (초과 시 OS `listen` backlog 대기) |
@@ -349,13 +396,15 @@ curl http://localhost:8080/internal/probe
 │   │   └── tests/                      # gRPC CRUD/스트리밍/인증/데드라인/연결 상한 테스트
 │   ├── opensearch-pipeline/            # [Independent OpenSearch Pipeline] ItemRepository/rust-api 비의존
 │   │   ├── src/{lib.rs,main.rs,cli.rs,client.rs,bulk.rs,config.rs,error.rs,mapping.rs,model.rs,query.rs}
+│   │   ├── src/lifecycle/              # alias 생명주기 (`mod.rs`, `init.rs`, `write.rs`, `status.rs`, `rebuild.rs`)
 │   │   ├── benches/pipeline_bench.rs   # criterion 마이크로 벤치마크
-│   │   └── tests/                      # unit_and_dsl_test.rs, offline_pipeline_test.rs, live_opensearch_test.rs
-│   └── test-support/                   # [dev-dependencies 전용] 공용 arXiv 픽스처
-├── tests/                              # 워크스페이스 HTTP 통합·설정·프로브·ItemRepo·로더/통합 서버 테스트
+│   │   └── tests/                      # unit_and_dsl, offline_pipeline, lifecycle_mock, rebuild_mock, live_opensearch, common/, internal/
+│   └── test-support/                   # [dev-dependencies 전용] fixtures.rs, temp.rs, log_buf.rs, child.rs
+├── tests/                              # 워크스페이스 HTTP 통합·설정·프로브·ItemRepo·로더/통합 서버·종료 신호 테스트
 │   ├── config_and_probe_test.rs
 │   ├── integration_test.rs             # REST, API Key/DenyAll 인증, Keyset 페이징, RIF Shedding
 │   ├── memory_store_test.rs            # ItemRepo & ReadinessStatus
+│   ├── shutdown_signal_test.rs         # rust-api 바이너리 SIGINT/SIGTERM 정상 종료 검증 (별도 프로세스)
 │   └── unified_and_loader_test.rs      # 워밍업 게이트, take 라인 캡, 조기 종료/시그널 전파, 공유 RIF
 ├── flake.nix                           # Nix Flakes 재현 가능 개발/빌드 환경 (`flake.lock` 포함)
 ├── Dockerfile                          # 멀티 스테이지 빌드 (보안 강화 + 자체 헬스체크)
@@ -399,7 +448,7 @@ curl http://localhost:8080/internal/probe
   - 기본 Fail-closed `WritePolicy` (루프백 예외 없음): `API_KEY` 미설정 시 기본 `DenyAll`, 명시적 `ALLOW_UNAUTHENTICATED_WRITES=1` opt-in 시에만 `AllowAll` + `WARN` 로그
   - 최소 권한 CORS 정책 (`ALLOWED_ORIGINS` 기반 Origin 제한 및 명시적 메서드/헤더 허용)
   - 상수 시간 비교(`constant_time_eq`)를 적용한 API Key 인증 미들웨어로 타이밍 공격 완화
-  - Newtype(`ItemTitle`, `ItemContent`, `SearchQuery`)으로 잘못된 입력 상태를 컴파일 타임에 차단
+  - Newtype(`ItemTitle`, `ItemContent`, `SearchQuery`)으로 검증을 통과한 값만 도메인 타입으로 만들 수 있게 제한(값 검사는 실행 중에 수행)
   - 요청 본문/gRPC 디코드 크기 제한 (`64 KiB`, gRPC 초과 시 `Code::OutOfRange`), `INITIAL_CORPUS_JSONL` `take(128 KiB + 1)` 라인 캡, 최대 저장 개수(`50,000`개) 제한 및 REST·gRPC 공유 Lock-free CAS `503` / `RESOURCE_EXHAUSTED` Load Shedding으로 메모리 고갈/큐 포화 방어
   - Kubernetes Secret 주입 예시 (실제 Secret 매니페스트·값은 절대 커밋 금지):
     ```bash
@@ -460,7 +509,7 @@ curl http://localhost:8080/internal/probe
 
 ## AI-Assisted Engineering Workflow
 
-이 프로젝트는 **Antigravity (AI Coding Agent)** 및 **MCP 생태계**(`Notion`, `GitHub`, `Context7`, `Sequential Thinking`, `Graphify`)와 페어 프로그래밍 형태로 설계·검증되었습니다.
+이 프로젝트는 **Antigravity (AI Coding Agent)**, **Claude Code**, **MCP 생태계**(`Notion`, `GitHub`, `Context7`, `Sequential Thinking`, `Graphify`)와 협업하여 설계·검증되었습니다.
 
-- **역할 분담 (Human-in-the-Loop)**: 아키텍처 의사결정(헥사고날 → Idiomatic Rust `enum` 다형성·Newtype 전환), 성능 병목 가설 수립(역색인+BM25, `Arc<Item>` 64-Shard `RwLock`, CAS RIF 백프레셔), 실측 검증 및 Kubernetes/Argo CD 트러블슈팅(`RUSTSEC-2026-0543` `jiff` 전환, HPA vs Argo CD `selfHeal` 충돌 해결)의 최종 판단과 검증은 개발자가 직접 주도했습니다.
+- **역할 분담 (Human-in-the-Loop)**: 구현은 **Antigravity**, 코드 리뷰와 검증은 **Claude Code**, 최종 판단과 머지는 **개발자**가 맡았습니다. 아키텍처 의사결정(헥사고날 → Idiomatic Rust `enum` 다형성·Newtype 전환), 성능 병목 가설 수립(역색인+BM25, `Arc<Item>` 64-Shard `RwLock`, CAS RIF 백프레셔), 실측 검증 및 Kubernetes/Argo CD 트러블슈팅(`RUSTSEC-2026-0543` `jiff` 전환, HPA vs Argo CD `selfHeal` 충돌 해결)의 최종 판단과 검증은 개발자가 직접 주도했습니다.
 - **재현성과 검증 원칙**: 모든 변경 코드는 `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `nix build`, `fortio` 인클러스터 부하 테스트를 통해 실제 실행 결과로 검증했습니다.
