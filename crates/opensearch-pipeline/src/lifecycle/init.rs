@@ -3,10 +3,9 @@
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use tokio::fs::File;
 use tokio::sync::watch;
 
-use crate::bulk::{ingest_jsonl_file_with_cancel, BulkIngestStats};
+use crate::bulk::{ingest_jsonl_file_with_cancel, open_file_with_cancel, BulkIngestStats};
 use crate::client::OpenSearchClient;
 use crate::config::{BulkIngestConfig, IndexName};
 use crate::error::PipelineError;
@@ -46,12 +45,16 @@ pub async fn init_alias_from_file(
         )));
     }
     // Verify input file is readable before creating a new empty backing index.
-    let _probe = File::open(path_ref).await.map_err(|err| {
-        PipelineError::Io(std::io::Error::new(
-            err.kind(),
-            format!("cannot open init file '{}': {err}", path_ref.display()),
-        ))
-    })?;
+    let mut init_cancel_rx = cancel_rx.clone();
+    let _probe = open_file_with_cancel(path_ref, &mut init_cancel_rx, "init")
+        .await
+        .map_err(|err| match err {
+            PipelineError::Io(io_err) => PipelineError::Io(std::io::Error::new(
+                io_err.kind(),
+                format!("cannot open init file '{}': {io_err}", path_ref.display()),
+            )),
+            other => other,
+        })?;
     drop(_probe);
 
     let new_index = generate_backing_index_name(alias)?;

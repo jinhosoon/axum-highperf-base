@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use tokio::fs::File;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinSet;
 
@@ -647,6 +647,27 @@ pub(crate) async fn ingest_batches_inner(
     stream_bulk_batches::<IndexBulkOp>(client, index, path_ref, cfg, require_alias, cancel_rx).await
 }
 
+pub(crate) async fn open_file_with_cancel(
+    path_ref: &Path,
+    cancel_rx: &mut watch::Receiver<bool>,
+    stream_label: &str,
+) -> Result<File, PipelineError> {
+    if *cancel_rx.borrow() {
+        return Err(PipelineError::Cancelled(format!(
+            "{stream_label} cancelled before opening input file"
+        )));
+    }
+    tokio::select! {
+        biased;
+        () = wait_for_cancel(cancel_rx) => {
+            Err(PipelineError::Cancelled(format!(
+                "{stream_label} cancelled while opening input file"
+            )))
+        }
+        res = File::open(path_ref) => Ok(res?),
+    }
+}
+
 pub(crate) async fn stream_bulk_batches<O: BulkOp>(
     client: &OpenSearchClient,
     target_index: &IndexName,
@@ -655,8 +676,19 @@ pub(crate) async fn stream_bulk_batches<O: BulkOp>(
     require_alias: bool,
     mut cancel_rx: watch::Receiver<bool>,
 ) -> Result<(usize, usize, BulkBatchOutcome), PipelineError> {
-    let file = File::open(path_ref).await?;
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let file = open_file_with_cancel(path_ref, &mut cancel_rx, O::STREAM_LABEL).await?;
+    let reader = BufReader::with_capacity(64 * 1024, file);
+    stream_bulk_reader::<O, _>(client, target_index, reader, cfg, require_alias, cancel_rx).await
+}
+
+pub(crate) async fn stream_bulk_reader<O: BulkOp, R: AsyncBufRead + Unpin>(
+    client: &OpenSearchClient,
+    target_index: &IndexName,
+    mut reader: R,
+    cfg: &BulkIngestConfig,
+    require_alias: bool,
+    mut cancel_rx: watch::Receiver<bool>,
+) -> Result<(usize, usize, BulkBatchOutcome), PipelineError> {
     let mut line_buf = Vec::with_capacity(O::INITIAL_LINE_CAP);
 
     let sem = Arc::new(Semaphore::new(cfg.max_in_flight_batches));
@@ -681,10 +713,24 @@ pub(crate) async fn stream_bulk_batches<O: BulkOp>(
         }
 
         line_buf.clear();
-        let bytes_read = (&mut reader)
-            .take((MAX_JSONL_LINE_BYTES as u64) + 1)
-            .read_until(b'\n', &mut line_buf)
-            .await?;
+        let mut limited = (&mut reader).take((MAX_JSONL_LINE_BYTES as u64) + 1);
+        let bytes_read = tokio::select! {
+            biased;
+            () = wait_for_cancel(&mut cancel_rx) => {
+                first_error = Some(PipelineError::Cancelled(format!(
+                    "{} cancelled while reading input",
+                    O::STREAM_LABEL
+                )));
+                break;
+            }
+            res = limited.read_until(b'\n', &mut line_buf) => match res {
+                Ok(n) => n,
+                Err(err) => {
+                    first_error = Some(PipelineError::Io(err));
+                    break;
+                }
+            },
+        };
         if bytes_read == 0 {
             break;
         }
@@ -896,3 +942,7 @@ pub fn read_process_vm_hwm_kib() -> Option<u64> {
     }
     None
 }
+
+#[cfg(test)]
+#[path = "../tests/internal/bulk_read_error.rs"]
+mod tests;

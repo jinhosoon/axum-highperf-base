@@ -43,6 +43,8 @@ struct LifecycleMockState {
     return_item_403_on_bulk: bool,
     fail_delete_429_once: bool,
     did_fail_delete_429: bool,
+    head_index_calls: usize,
+    put_index_calls: usize,
 }
 
 async fn spawn_lifecycle_mock(
@@ -115,7 +117,9 @@ async fn handle_head_index(
     State(state): State<Arc<Mutex<LifecycleMockState>>>,
     Path(index): Path<String>,
 ) -> StatusCode {
-    if state.lock().await.indices.contains_key(&index) {
+    let mut s = state.lock().await;
+    s.head_index_calls += 1;
+    if s.indices.contains_key(&index) {
         StatusCode::OK
     } else {
         StatusCode::NOT_FOUND
@@ -128,6 +132,7 @@ async fn handle_put_index(
     Json(_body): Json<Value>,
 ) -> impl IntoResponse {
     let mut s = state.lock().await;
+    s.put_index_calls += 1;
     s.indices.entry(index).or_default();
     (StatusCode::OK, Json(json!({ "acknowledged": true }))).into_response()
 }
@@ -838,4 +843,110 @@ async fn cli_lifecycle_end_to_end_and_delete_validation_and_retries() {
     }
 
     handle.abort();
+}
+
+#[cfg(unix)]
+async fn assert_init_writerless_fifo_exits_on_signal(sig: &str) {
+    use std::process::Stdio;
+
+    let state = Arc::new(Mutex::new(LifecycleMockState::default()));
+    let (addr, handle) = spawn_lifecycle_mock(state.clone()).await;
+
+    let fifo_path = std::env::temp_dir().join(format!(
+        "a1_init_fifo_{}_{}.fifo",
+        sig.to_ascii_lowercase(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mkfifo_status = Command::new("mkfifo")
+        .arg(&fifo_path)
+        .status()
+        .expect("create FIFO");
+    assert!(mkfifo_status.success());
+
+    let bin = env!("CARGO_BIN_EXE_opensearch-pipeline");
+    let mut child = Command::new(bin)
+        .args([
+            "init",
+            "--alias",
+            "papers",
+            "--file",
+            fifo_path.to_str().unwrap(),
+        ])
+        .env("OPENSEARCH_ALLOW_INSECURE", "1")
+        .env("OPENSEARCH_URL", format!("http://{addr}"))
+        .env_remove("OPENSEARCH_API_KEY")
+        .env_remove("OPENSEARCH_USER")
+        .env_remove("OPENSEARCH_PASSWORD")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn opensearch-pipeline init FIFO child");
+
+    // Wait until HEAD /{alias} completes (init is now entering pre-check File::open on the FIFO).
+    for _ in 0..100 {
+        if state.lock().await.head_index_calls > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        state.lock().await.head_index_calls > 0,
+        "init child did not reach pre-check File::open"
+    );
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let pid = child.id().to_string();
+    let kill_status = Command::new("kill")
+        .args(["-s", sig, &pid])
+        .status()
+        .expect("send signal to init FIFO child");
+    assert!(kill_status.success());
+
+    let mut exited = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if child.try_wait().expect("try_wait init child").is_some() {
+            exited = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    if !exited {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(&fifo_path);
+        handle.abort();
+        panic!("init FIFO process did not exit within 3s after SIG{sig}");
+    }
+
+    let output = child.wait_with_output().expect("collect init FIFO output");
+    let _ = std::fs::remove_file(&fifo_path);
+
+    assert!(
+        !output.status.success(),
+        "SIG{sig} cancelled init FIFO must exit non-zero"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("cancelled"),
+        "expected cancellation error in stderr, got: {stderr}"
+    );
+    let s = state.lock().await;
+    assert_eq!(s.put_index_calls, 0, "cancelled init must not create any index");
+    assert!(s.indices.is_empty());
+
+    handle.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_init_writerless_fifo_exits_on_sigint_without_creating_index() {
+    assert_init_writerless_fifo_exits_on_signal("INT").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_init_writerless_fifo_exits_on_sigterm_without_creating_index() {
+    assert_init_writerless_fifo_exits_on_signal("TERM").await;
 }
