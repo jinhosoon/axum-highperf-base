@@ -1257,3 +1257,69 @@ async fn corpus_load_then_api_create_and_delete_reflect_in_search() {
     assert!(!hit_ids.contains(&corpus_id.to_string().as_str()));
     assert!(hit_ids.contains(&new_id.as_str()));
 }
+
+#[cfg(unix)]
+#[test]
+fn rust_api_binary_exits_zero_on_sigint_and_sigterm() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command, Stdio};
+
+    struct KillOnDrop(Option<Child>);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
+    let bin = env!("CARGO_BIN_EXE_rust-api");
+    for sig in ["INT", "TERM"] {
+        let mut child = Command::new(bin)
+            .env("HOST", "127.0.0.1")
+            .env("PORT", "0")
+            .env("GRPC_PORT", "0")
+            .env("RUST_LOG", "rust_api=info")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn rust-api binary");
+        let pid = child.id().to_string();
+        let stdout = child.stdout.take().expect("piped stdout");
+        let mut guard = KillOnDrop(Some(child));
+
+        let mut ready = false;
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        while reader.read_line(&mut line).expect("read stdout") > 0 {
+            if line.contains("HTTP server listening on") {
+                ready = true;
+                break;
+            }
+            line.clear();
+        }
+        assert!(ready, "rust-api did not become ready before SIG{sig}");
+
+        let kill_status = Command::new("kill")
+            .args(["-s", sig, &pid])
+            .status()
+            .expect("send signal");
+        assert!(kill_status.success());
+
+        let child_ref = guard.0.as_mut().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(st) = child_ref.try_wait().expect("try_wait") {
+                guard.0.take();
+                break st;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "rust-api did not exit within 5s after SIG{sig}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        assert_eq!(status.code(), Some(0), "expected exit 0 on SIG{sig}, got {status:?}");
+    }
+}
