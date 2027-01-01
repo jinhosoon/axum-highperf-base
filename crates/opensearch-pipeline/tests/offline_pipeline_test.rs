@@ -1053,7 +1053,7 @@ async fn assert_fifo_ingest_exits_on_signal(sig: &str, open_writer: bool) {
     .env_remove("OPENSEARCH_PASSWORD")
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
-    let child = common::fifo::ChildGuard::spawn(&mut cmd);
+    let child = test_support::child::ChildGuard::spawn(&mut cmd);
 
     // Wait until refresh_interval "-1" is applied (child is entering open/read on FIFO)
     for _ in 0..100 {

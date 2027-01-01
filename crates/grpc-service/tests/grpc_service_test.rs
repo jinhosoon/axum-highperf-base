@@ -747,3 +747,33 @@ async fn serve_grpc_binds_localhost_hostname() {
         .unwrap()
         .unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn grpc_service_binary_exits_zero_on_sigint_and_sigterm() {
+    use std::process::{Command, Stdio};
+    use test_support::child::ChildGuard;
+
+    let bin = env!("CARGO_BIN_EXE_grpc-service");
+    for sig in ["INT", "TERM"] {
+        let mut cmd = Command::new(bin);
+        cmd.env("GRPC_HOST", "127.0.0.1")
+            .env("GRPC_PORT", "0")
+            .env("RUST_LOG", "grpc_service=info")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut guard = ChildGuard::spawn(&mut cmd);
+        guard
+            .wait_for_stdout_line("gRPC server listening", Duration::from_secs(5), "grpc-service")
+            .await;
+        let output = guard
+            .send_signal_and_wait_exit(sig, Duration::from_secs(5), "grpc-service")
+            .await;
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "expected exit 0 on SIG{sig}, got {:?}",
+            output.status
+        );
+    }
+}

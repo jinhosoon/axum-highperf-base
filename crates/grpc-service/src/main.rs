@@ -4,9 +4,9 @@ use std::time::Duration;
 
 use domain::{LoadTracker, WritePolicy};
 use grpc_service::{
-    parse_bool_flag, parse_bounded_usize, GrpcServerConfig, DEFAULT_GRPC_MAX_CONCURRENCY,
-    DEFAULT_GRPC_MAX_CONCURRENT_STREAMS, DEFAULT_GRPC_MAX_CONNECTIONS,
-    DEFAULT_GRPC_SHUTDOWN_DRAIN_TIMEOUT,
+    parse_bool_flag, parse_bounded_usize, shutdown_signal, GrpcServerConfig,
+    DEFAULT_GRPC_MAX_CONCURRENCY, DEFAULT_GRPC_MAX_CONCURRENT_STREAMS,
+    DEFAULT_GRPC_MAX_CONNECTIONS, DEFAULT_GRPC_SHUTDOWN_DRAIN_TIMEOUT,
 };
 use search_core::{SearchEngine, DEFAULT_MAX_ITEMS};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -19,37 +19,6 @@ fn init_tracing() {
         )
         .with(tracing_subscriber::fmt::layer())
         .init();
-}
-
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        if let Err(err) = tokio::signal::ctrl_c().await {
-            tracing::error!(error = %err, "Failed to install CTRL+C signal handler");
-        }
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut sig) => {
-                sig.recv().await;
-            }
-            Err(err) => {
-                tracing::error!(error = %err, "Failed to install SIGTERM signal handler");
-                std::future::pending::<()>().await;
-            }
-        }
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        _ = ctrl_c => {},
-        _ = terminate => {},
-    }
-
-    tracing::info!("Shutdown signal received, stopping gRPC server...");
 }
 
 #[tokio::main]
