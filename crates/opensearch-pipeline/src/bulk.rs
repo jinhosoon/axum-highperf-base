@@ -455,6 +455,7 @@ struct RefreshRestoreGuard {
     armed: bool,
     client: OpenSearchClient,
     index: IndexName,
+    handle: tokio::runtime::Handle,
 }
 
 impl RefreshRestoreGuard {
@@ -463,6 +464,7 @@ impl RefreshRestoreGuard {
             armed: true,
             client,
             index,
+            handle: tokio::runtime::Handle::current(),
         }
     }
 
@@ -503,19 +505,23 @@ impl Drop for RefreshRestoreGuard {
         if !self.armed {
             return;
         }
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let client = self.client.clone();
-            let index = self.index.clone();
-            handle.spawn(async move {
-                if let Err(err) = restore_refresh_interval_with_retry(&client, &index).await {
-                    tracing::warn!(
-                        error = %err,
-                        index = %index,
-                        "Failed to restore refresh_interval after dropped ingest future"
-                    );
-                }
-            });
-        }
+        // Log recovery guidance BEFORE spawning in case the runtime is already shutting down.
+        tracing::warn!(
+            index = %self.index,
+            recovery = %format!("PUT /{}/_settings {{\"index\":{{\"refresh_interval\":\"1s\"}}}}", self.index),
+            "RefreshRestoreGuard dropped while armed; scheduling refresh_interval='1s' restore"
+        );
+        let client = self.client.clone();
+        let index = self.index.clone();
+        self.handle.spawn(async move {
+            if let Err(err) = restore_refresh_interval_with_retry(&client, &index).await {
+                tracing::warn!(
+                    error = %err,
+                    index = %index,
+                    "Failed to restore refresh_interval after dropped ingest future"
+                );
+            }
+        });
     }
 }
 

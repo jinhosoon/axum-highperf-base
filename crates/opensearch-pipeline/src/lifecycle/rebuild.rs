@@ -48,6 +48,7 @@ struct WriteBlockGuard {
     armed: bool,
     client: OpenSearchClient,
     index: IndexName,
+    handle: tokio::runtime::Handle,
 }
 
 impl WriteBlockGuard {
@@ -56,6 +57,7 @@ impl WriteBlockGuard {
             armed: true,
             client,
             index,
+            handle: tokio::runtime::Handle::current(),
         }
     }
 
@@ -69,19 +71,23 @@ impl Drop for WriteBlockGuard {
         if !self.armed {
             return;
         }
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let client = self.client.clone();
-            let index = self.index.clone();
-            handle.spawn(async move {
-                if let Err(err) = unlock_index_write_with_retry(&client, &index).await {
-                    tracing::warn!(
-                        error = %err,
-                        index = %index,
-                        "Failed to unlock write block after dropped rebuild future"
-                    );
-                }
-            });
-        }
+        // Log recovery guidance BEFORE spawning in case the runtime is already shutting down.
+        tracing::warn!(
+            index = %self.index,
+            recovery = %format!("inspect with status and run unlock (or PUT /{}/_settings {{\"index\":{{\"blocks\":{{\"write\":false}}}}}}) once rebuild has exited", self.index),
+            "WriteBlockGuard dropped while armed; scheduling write block unlock"
+        );
+        let client = self.client.clone();
+        let index = self.index.clone();
+        self.handle.spawn(async move {
+            if let Err(err) = unlock_index_write_with_retry(&client, &index).await {
+                tracing::warn!(
+                    error = %err,
+                    index = %index,
+                    "Failed to unlock write block after dropped rebuild future"
+                );
+            }
+        });
     }
 }
 
@@ -459,3 +465,7 @@ pub async fn rebuild_alias_with_poll(
         ),
     })
 }
+
+#[cfg(test)]
+#[path = "../../tests/internal/rebuild_guard.rs"]
+mod tests;
