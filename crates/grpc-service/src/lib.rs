@@ -681,42 +681,64 @@ pub async fn spawn_grpc_server_with_config(
     Ok((addr, handle))
 }
 
-/// Waits for `Ctrl+C` (`SIGINT`) or `SIGTERM` for graceful shutdown.
+/// Registers `SIGINT` and `SIGTERM` immediately when called and returns a future that waits for either.
 ///
-/// If registering either signal handler fails (or if the `SIGTERM` stream closes unexpectedly),
+/// Eager registration prevents signals arriving between bind/listen and the first poll from killing the process with the default OS action.
+/// If registering either signal handler fails (or if a signal stream closes unexpectedly),
 /// logs the error and abandons only that signal while continuing to wait for the remaining signal
 /// rather than panicking or exiting immediately.
-pub async fn shutdown_signal() {
-    let ctrl_c = async {
-        if let Err(err) = tokio::signal::ctrl_c().await {
-            tracing::error!(error = %err, "Failed to install CTRL+C signal handler");
-            std::future::pending::<()>().await;
+pub fn shutdown_signal() -> impl std::future::Future<Output = ()> + Send + 'static {
+    #[cfg(unix)]
+    let sigint = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()) {
+        Ok(sig) => Some(sig),
+        Err(err) => {
+            tracing::error!(error = %err, "Failed to install SIGINT signal handler");
+            None
+        }
+    };
+    #[cfg(unix)]
+    let sigterm = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(sig) => Some(sig),
+        Err(err) => {
+            tracing::error!(error = %err, "Failed to install SIGTERM signal handler");
+            None
         }
     };
 
     #[cfg(unix)]
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut sig) => {
-                if sig.recv().await.is_none() {
-                    tracing::error!("SIGTERM signal stream closed unexpectedly");
+    async fn wait_unix_signal(mut sig: Option<tokio::signal::unix::Signal>, name: &str) {
+        match sig.as_mut() {
+            Some(stream) => {
+                if stream.recv().await.is_none() {
+                    tracing::error!("{name} signal stream closed unexpectedly");
                     std::future::pending::<()>().await;
                 }
             }
-            Err(err) => {
-                tracing::error!(error = %err, "Failed to install SIGTERM signal handler");
-                std::future::pending::<()>().await;
-            }
+            None => std::future::pending::<()>().await,
         }
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        _ = ctrl_c => {},
-        _ = terminate => {},
     }
 
-    tracing::info!("Shutdown signal received, finishing in-flight requests...");
+    async move {
+        #[cfg(unix)]
+        let ctrl_c = wait_unix_signal(sigint, "SIGINT");
+        #[cfg(not(unix))]
+        let ctrl_c = async {
+            if let Err(err) = tokio::signal::ctrl_c().await {
+                tracing::error!(error = %err, "Failed to install CTRL+C signal handler");
+                std::future::pending::<()>().await;
+            }
+        };
+
+        #[cfg(unix)]
+        let terminate = wait_unix_signal(sigterm, "SIGTERM");
+        #[cfg(not(unix))]
+        let terminate = std::future::pending::<()>();
+
+        tokio::select! {
+            _ = ctrl_c => {},
+            _ = terminate => {},
+        }
+
+        tracing::info!("Shutdown signal received, finishing in-flight requests...");
+    }
 }
