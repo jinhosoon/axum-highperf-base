@@ -1,0 +1,134 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1120" role="img" aria-label="검색 서버, OpenSearch 색인 도구, 자동 배포의 전체 구조" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Pretendard,Apple SD Gothic Neo,Malgun Gothic,Noto Sans KR,Noto Sans CJK KR,sans-serif"><defs><marker id="g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#64748b"/></marker><marker id="o" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#c2410c"/></marker><marker id="t" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#0f766e"/></marker><marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#1d4ed8"/></marker></defs><rect width="1000" height="1120" rx="16" fill="#ffffff"/><rect x="150" y="20" width="830" height="530" rx="14" fill="#fff7ed" stroke="#fdba74" stroke-width="2"/>
+<text x="170" y="50" font-size="18" fill="#c2410c" font-weight="700" text-anchor="start">rust-api 검색 서버</text>
+<text x="960" y="50" font-size="14" fill="#475569" font-weight="400" text-anchor="end">프로세스 하나 · 데이터는 메모리에 저장</text>
+<rect x="20" y="115" width="115" height="95" rx="10" fill="#fff" stroke="#cbd5e1" stroke-width="1.5"/>
+<text x="77.5" y="148.5" font-size="16" fill="#0f172a" font-weight="700" text-anchor="middle">사용자</text>
+<text x="77.5" y="170.5" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">웹 · 앱</text>
+<text x="77.5" y="190.5" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">다른 서버</text>
+<rect x="170" y="75" width="180" height="84" rx="10" fill="#fff" stroke="#cbd5e1" stroke-width="1.5"/>
+<text x="260.0" y="103.0" font-size="16" fill="#0f172a" font-weight="700" text-anchor="middle">REST API</text>
+<text x="260.0" y="125.0" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">Axum</text>
+<text x="260.0" y="145.0" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">추가·수정·삭제·검색</text>
+<rect x="170" y="176" width="180" height="84" rx="10" fill="#fff" stroke="#cbd5e1" stroke-width="1.5"/>
+<text x="260.0" y="204.0" font-size="16" fill="#0f172a" font-weight="700" text-anchor="middle">gRPC API</text>
+<text x="260.0" y="226.0" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">tonic · 선택 사용</text>
+<text x="260.0" y="246.0" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">결과 스트리밍</text>
+<path d="M135 145 L152 145 L152 117 L168 117" fill="none" stroke="#64748b" stroke-width="2" marker-end="url(#g)"/>
+<path d="M135 180 L152 180 L152 218 L168 218" fill="none" stroke="#64748b" stroke-width="2" marker-end="url(#g)"/>
+<rect x="390" y="75" width="570" height="185" rx="10" fill="#fff" stroke="#fdba74" stroke-width="1.5"/>
+<text x="675" y="104" font-size="16" fill="#c2410c" font-weight="700" text-anchor="middle">요청 관문: 통과한 요청만 엔진으로</text>
+<rect x="405" y="125" width="165" height="110" rx="10" fill="#fff7ed" stroke="#fed7aa" stroke-width="1.5"/>
+<text x="487.5" y="166.0" font-size="16" fill="#0f172a" font-weight="700" text-anchor="middle">1. 과부하 차단</text>
+<text x="487.5" y="188.0" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">한도를 넘으면</text>
+<text x="487.5" y="208.0" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">바로 거절</text>
+<rect x="592" y="125" width="165" height="110" rx="10" fill="#fff7ed" stroke="#fed7aa" stroke-width="1.5"/>
+<text x="674.5" y="166.0" font-size="16" fill="#0f172a" font-weight="700" text-anchor="middle">2. 쓰기 인증</text>
+<text x="674.5" y="188.0" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">키 설정이 없으면</text>
+<text x="674.5" y="208.0" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">쓰기 거부</text>
+<rect x="779" y="125" width="165" height="110" rx="10" fill="#fff7ed" stroke="#fed7aa" stroke-width="1.5"/>
+<text x="861.5" y="166.0" font-size="16" fill="#0f172a" font-weight="700" text-anchor="middle">3. 준비 확인</text>
+<text x="861.5" y="188.0" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">시작 적재 중에는</text>
+<text x="861.5" y="208.0" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">쓰기 거부</text>
+<path d="M570 180 L590 180" fill="none" stroke="#64748b" stroke-width="2" marker-end="url(#g)"/>
+<path d="M757 180 L777 180" fill="none" stroke="#64748b" stroke-width="2" marker-end="url(#g)"/>
+<path d="M350 117 L388 117" fill="none" stroke="#64748b" stroke-width="2" marker-end="url(#g)"/>
+<path d="M350 218 L388 218" fill="none" stroke="#64748b" stroke-width="2" marker-end="url(#g)"/>
+<rect x="170" y="295" width="790" height="240" rx="12" fill="#fff" stroke="#ea580c" stroke-width="2"/>
+<text x="190" y="324" font-size="18" fill="#c2410c" font-weight="700" text-anchor="start">search-core 검색 엔진</text>
+<text x="940" y="324" font-size="14" fill="#475569" font-weight="400" text-anchor="end">외부 검색 라이브러리·DB 없이 직접 구현</text>
+<path d="M675 260 L675 293" fill="none" stroke="#64748b" stroke-width="2" marker-end="url(#g)"/>
+<rect x="190" y="342" width="220" height="88" rx="10" fill="#fff" stroke="#cbd5e1" stroke-width="1.5"/>
+<text x="300.0" y="372.0" font-size="16" fill="#0f172a" font-weight="700" text-anchor="middle">분석기</text>
+<text x="300.0" y="394.0" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">불용어 제거 · 어미 정리</text>
+<text x="300.0" y="414.0" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">하이픈 복합어 처리</text>
+<rect x="455" y="342" width="220" height="88" rx="10" fill="#fff" stroke="#cbd5e1" stroke-width="1.5"/>
+<text x="565.0" y="372.0" font-size="16" fill="#0f172a" font-weight="700" text-anchor="middle">역색인</text>
+<text x="565.0" y="394.0" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">단어 → 문서 목록</text>
+<text x="565.0" y="414.0" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">제목 가중치 2배</text>
+<rect x="720" y="342" width="220" height="88" rx="10" fill="#fff" stroke="#cbd5e1" stroke-width="1.5"/>
+<text x="830.0" y="372.0" font-size="16" fill="#0f172a" font-weight="700" text-anchor="middle">BM25 순위</text>
+<text x="830.0" y="394.0" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">관련도 점수 계산</text>
+<text x="830.0" y="414.0" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">상위 K개만 유지</text>
+<path d="M410 386 L453 386" fill="none" stroke="#64748b" stroke-width="2" marker-end="url(#g)"/>
+<path d="M675 386 L718 386" fill="none" stroke="#64748b" stroke-width="2" marker-end="url(#g)"/>
+<rect x="190" y="463" width="750" height="58" rx="10" fill="#fff" stroke="#cbd5e1" stroke-width="1.5"/>
+<text x="565.0" y="488.0" font-size="16" fill="#0f172a" font-weight="700" text-anchor="middle">문서 저장소</text>
+<text x="565.0" y="510.0" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">64개 구역으로 나눠 잠금 경쟁을 줄임 · 커서 방식 목록 조회</text>
+<path d="M830 430 L830 461" fill="none" stroke="#64748b" stroke-width="2" marker-end="url(#g)"/>
+<text x="870" y="451" font-size="14" fill="#64748b" font-weight="600" text-anchor="middle">문서 찾기</text>
+<path d="M300 430 L300 461" fill="none" stroke="#64748b" stroke-width="2" marker-end="url(#g)"/>
+<text x="322" y="451" font-size="14" fill="#64748b" font-weight="600" text-anchor="middle">저장</text>
+<rect x="20" y="445" width="115" height="92" rx="10" fill="#fff" stroke="#cbd5e1" stroke-width="1.5"/>
+<text x="77.5" y="477.0" font-size="15" fill="#0f172a" font-weight="700" text-anchor="middle">JSONL 파일</text>
+<text x="77.5" y="499.0" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">시작할 때</text>
+<text x="77.5" y="519.0" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">적재 (선택)</text>
+<path d="M135 491 L168 491" fill="none" stroke="#64748b" stroke-width="2" marker-end="url(#g)"/>
+<rect x="150" y="575" width="830" height="285" rx="14" fill="#f0fdfa" stroke="#5eead4" stroke-width="2"/>
+<text x="170" y="605" font-size="18" fill="#0f766e" font-weight="700" text-anchor="start">opensearch-pipeline 색인 운영 도구</text>
+<text x="960" y="605" font-size="14" fill="#475569" font-weight="400" text-anchor="end">명령줄 프로그램 · rust-api와 아직 연결 안 됨</text>
+<rect x="20" y="640" width="115" height="70" rx="10" fill="#fff" stroke="#cbd5e1" stroke-width="1.5"/>
+<text x="77.5" y="671.0" font-size="15" fill="#0f172a" font-weight="700" text-anchor="middle">JSONL 파일</text>
+<text x="77.5" y="693.0" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">추가할 문서</text>
+<rect x="170" y="630" width="215" height="90" rx="10" fill="#fff" stroke="#cbd5e1" stroke-width="1.5"/>
+<text x="277.5" y="661.0" font-size="16" fill="#0f172a" font-weight="700" text-anchor="middle">스트리밍 읽기</text>
+<text x="277.5" y="683.0" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">줄 크기 제한 · 형식 검사</text>
+<text x="277.5" y="703.0" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">취소 시 전송분 마무리</text>
+<rect x="425" y="630" width="215" height="90" rx="10" fill="#fff" stroke="#cbd5e1" stroke-width="1.5"/>
+<text x="532.5" y="661.0" font-size="16" fill="#0f172a" font-weight="700" text-anchor="middle">묶음 전송 (_bulk)</text>
+<text x="532.5" y="683.0" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">동시 전송 수 제한</text>
+<text x="532.5" y="703.0" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">일시 오류만 다시 시도</text>
+<path d="M135 675 L168 675" fill="none" stroke="#0f766e" stroke-width="2" marker-end="url(#t)"/>
+<path d="M385 675 L423 675" fill="none" stroke="#0f766e" stroke-width="2" marker-end="url(#t)"/>
+<rect x="675" y="620" width="285" height="222" rx="12" fill="#fff" stroke="#14b8a6" stroke-width="2"/>
+<text x="692" y="648" font-size="17" fill="#0f766e" font-weight="700" text-anchor="start">OpenSearch</text>
+<rect x="692" y="668" width="105" height="100" rx="10" fill="#f0fdfa" stroke="#5eead4" stroke-width="1.5"/>
+<text x="744.5" y="704.0" font-size="16" fill="#0f172a" font-weight="700" text-anchor="middle">alias</text>
+<text x="744.5" y="726.0" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">검색·쓰기에</text>
+<text x="744.5" y="746.0" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">쓰는 이름</text>
+<rect x="845" y="662" width="100" height="48" rx="10" fill="#fff" stroke="#cbd5e1" stroke-width="1.5"/>
+<text x="895.0" y="692.0" font-size="15" fill="#0f172a" font-weight="700" text-anchor="middle">현재 색인</text>
+<rect x="845" y="728" width="100" height="48" rx="10" fill="#fff" stroke="#14b8a6" stroke-width="1.5"/>
+<text x="895.0" y="758.0" font-size="15" fill="#0f766e" font-weight="700" text-anchor="middle">새 색인</text>
+<path d="M640 690 L690 690" fill="none" stroke="#0f766e" stroke-width="2" marker-end="url(#t)"/>
+<path d="M797 686 L843 686" fill="none" stroke="#0f766e" stroke-width="2" marker-end="url(#t)"/>
+<path d="M797 752 L843 752" fill="none" stroke="#0f766e" stroke-width="2" stroke-dasharray="6 5" marker-end="url(#t)"/>
+<text x="817" y="803" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">교체할 때 alias가 가리키는</text>
+<text x="817" y="824" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">색인을 한 번에 바꿈</text>
+<rect x="170" y="740" width="470" height="102" rx="10" fill="#fff" stroke="#5eead4" stroke-width="1.5"/>
+<text x="405" y="766" font-size="16" fill="#0f766e" font-weight="700" text-anchor="middle">rebuild: 검색을 멈추지 않고 색인 교체</text>
+<text x="405" y="792" font-size="14" fill="#0f172a" font-weight="400" text-anchor="middle">쓰기 잠금 → 새 색인에 복사 → 개수·변경 확인 → alias 교체</text>
+<text x="405" y="822" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">그 밖의 명령: init · ingest · upsert · delete · status · search …</text>
+<rect x="20" y="885" width="960" height="215" rx="14" fill="#eff6ff" stroke="#93c5fd" stroke-width="2"/>
+<text x="40" y="915" font-size="18" fill="#1d4ed8" font-weight="700" text-anchor="start">자동 배포</text>
+<text x="960" y="915" font-size="14" fill="#475569" font-weight="400" text-anchor="end">main에 머지하면 rust-api가 클러스터까지 자동 반영</text>
+<rect x="40" y="960" width="125" height="84" rx="10" fill="#fff" stroke="#cbd5e1" stroke-width="1.5"/>
+<text x="102.5" y="998.0" font-size="16" fill="#0f172a" font-weight="700" text-anchor="middle">GitHub main</text>
+<text x="102.5" y="1020.0" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">리뷰 후 머지</text>
+<rect x="200" y="955" width="180" height="94" rx="10" fill="#fff" stroke="#cbd5e1" stroke-width="1.5"/>
+<text x="290.0" y="988.0" font-size="16" fill="#0f172a" font-weight="700" text-anchor="middle">GitHub Actions</text>
+<text x="290.0" y="1010.0" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">취약점 검사 · 테스트</text>
+<text x="290.0" y="1030.0" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">이미지 빌드</text>
+<rect x="425" y="930" width="145" height="62" rx="10" fill="#fff" stroke="#cbd5e1" stroke-width="1.5"/>
+<text x="497.5" y="957.0" font-size="16" fill="#0f172a" font-weight="700" text-anchor="middle">GHCR</text>
+<text x="497.5" y="979.0" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">이미지 저장</text>
+<rect x="425" y="1018" width="145" height="62" rx="10" fill="#fff" stroke="#cbd5e1" stroke-width="1.5"/>
+<text x="497.5" y="1045.0" font-size="16" fill="#0f172a" font-weight="700" text-anchor="middle">k8s 설정</text>
+<text x="497.5" y="1067.0" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">이미지 태그 갱신</text>
+<rect x="605" y="1005" width="140" height="80" rx="10" fill="#fff" stroke="#cbd5e1" stroke-width="1.5"/>
+<text x="675.0" y="1031.0" font-size="16" fill="#0f172a" font-weight="700" text-anchor="middle">Argo CD</text>
+<text x="675.0" y="1053.0" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">변경 감지</text>
+<text x="675.0" y="1073.0" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">차이 자동 복구</text>
+<rect x="785" y="930" width="175" height="155" rx="12" fill="#fff" stroke="#3b82f6" stroke-width="2"/>
+<text x="872" y="957" font-size="17" fill="#1d4ed8" font-weight="700" text-anchor="middle">Kubernetes</text>
+<text x="872" y="982" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">Pod 2~10개</text>
+<text x="872" y="1004" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">CPU 50% 기준 증감</text>
+<text x="872" y="1026" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">일반 사용자 권한</text>
+<text x="872" y="1048" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">읽기 전용 파일 시스템</text>
+<text x="872" y="1070" font-size="14" fill="#475569" font-weight="400" text-anchor="middle">준비된 Pod만 연결</text>
+<path d="M165 1002 L198 1002" fill="none" stroke="#1d4ed8" stroke-width="2" marker-end="url(#b)"/>
+<path d="M380 985 L402 985 L402 961 L423 961" fill="none" stroke="#1d4ed8" stroke-width="2" marker-end="url(#b)"/>
+<path d="M380 1020 L402 1020 L402 1049 L423 1049" fill="none" stroke="#1d4ed8" stroke-width="2" marker-end="url(#b)"/>
+<path d="M570 1049 L603 1049" fill="none" stroke="#1d4ed8" stroke-width="2" marker-end="url(#b)"/>
+<path d="M745 1049 L783 1049" fill="none" stroke="#1d4ed8" stroke-width="2" marker-end="url(#b)"/>
+<path d="M570 961 L783 961" fill="none" stroke="#1d4ed8" stroke-width="2" marker-end="url(#b)"/>
+<text x="676" y="951" font-size="14" fill="#1d4ed8" font-weight="600" text-anchor="middle">이미지 내려받기</text></svg>

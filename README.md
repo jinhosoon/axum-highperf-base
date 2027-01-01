@@ -58,12 +58,9 @@ curl "http://localhost:8080/api/items/search?q=container&limit=5"
 
 ## 아키텍처
 
-```text
-Client (REST HTTP/1.1) ──▶ rust-api (Axum REST + Arc<Item> 64-Shard + Okapi BM25 + RIF Backpressure)
-Client (gRPC HTTP/2)   ──▶ grpc-service (tonic + Protobuf Unary CRUD & SearchItemsStream)
+![검색 서버, OpenSearch 색인 도구, 자동 배포의 전체 구조](docs/images/architecture.svg)
 
-CI/CD: Developer → GitHub → GitHub Actions (RustSec + cargo test --workspace) → GHCR → k8s/ → Argo CD → Kubernetes HPA
-```
+`rust-api`와 `opensearch-pipeline`은 아직 서로 연결되어 있지 않습니다. 두 검색 엔진은 각각 독립적으로 동작합니다.
 
 ## 워크스페이스 서비스 구성
 
@@ -502,8 +499,6 @@ curl http://localhost:8080/internal/probe
 ![Argo CD Pod Logs](docs/images/argocd-pod-logs.png)
 
 </details>
-
-![Architecture](/architecture.svg)
 
 ---
 
