@@ -647,6 +647,27 @@ pub(crate) async fn ingest_batches_inner(
     stream_bulk_batches::<IndexBulkOp>(client, index, path_ref, cfg, require_alias, cancel_rx).await
 }
 
+pub(crate) async fn open_file_with_cancel(
+    path_ref: &Path,
+    cancel_rx: &mut watch::Receiver<bool>,
+    stream_label: &str,
+) -> Result<File, PipelineError> {
+    if *cancel_rx.borrow() {
+        return Err(PipelineError::Cancelled(format!(
+            "{stream_label} cancelled before opening input file"
+        )));
+    }
+    tokio::select! {
+        biased;
+        () = wait_for_cancel(cancel_rx) => {
+            Err(PipelineError::Cancelled(format!(
+                "{stream_label} cancelled while opening input file"
+            )))
+        }
+        res = File::open(path_ref) => Ok(res?),
+    }
+}
+
 pub(crate) async fn stream_bulk_batches<O: BulkOp>(
     client: &OpenSearchClient,
     target_index: &IndexName,
@@ -655,22 +676,7 @@ pub(crate) async fn stream_bulk_batches<O: BulkOp>(
     require_alias: bool,
     mut cancel_rx: watch::Receiver<bool>,
 ) -> Result<(usize, usize, BulkBatchOutcome), PipelineError> {
-    if *cancel_rx.borrow() {
-        return Err(PipelineError::Cancelled(format!(
-            "{} cancelled before opening input file",
-            O::STREAM_LABEL
-        )));
-    }
-    let file = tokio::select! {
-        biased;
-        () = wait_for_cancel(&mut cancel_rx) => {
-            return Err(PipelineError::Cancelled(format!(
-                "{} cancelled while opening input file",
-                O::STREAM_LABEL
-            )));
-        }
-        res = File::open(path_ref) => res?,
-    };
+    let file = open_file_with_cancel(path_ref, &mut cancel_rx, O::STREAM_LABEL).await?;
     let reader = BufReader::with_capacity(64 * 1024, file);
     stream_bulk_reader::<O, _>(client, target_index, reader, cfg, require_alias, cancel_rx).await
 }
