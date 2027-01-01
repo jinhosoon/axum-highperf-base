@@ -12,28 +12,6 @@ use super::WriteBlockGuard;
 use crate::client::OpenSearchClient;
 use crate::config::{IndexName, OpenSearchConfig};
 
-#[derive(Clone, Default)]
-struct BufWriter(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for BufWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufWriter {
-    type Writer = BufWriter;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
-    }
-}
-
 #[test]
 fn write_block_guard_drop_outside_runtime_logs_recovery_and_unlocks() {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -69,12 +47,12 @@ fn write_block_guard_drop_outside_runtime_logs_recovery_and_unlocks() {
     });
 
     // Drop on a plain non-Tokio thread while `rt` is still alive: Handle::try_current() is Err here.
-    let logs = BufWriter::default();
+    let logs = test_support::log_buf::LogBuffer::default();
     let logs_thread = logs.clone();
     std::thread::spawn(move || {
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
-            .with_writer(logs_thread)
+            .with_writer(move || logs_thread.clone())
             .finish();
         tracing::subscriber::with_default(subscriber, || {
             drop(guard);
@@ -83,7 +61,7 @@ fn write_block_guard_drop_outside_runtime_logs_recovery_and_unlocks() {
     .join()
     .unwrap();
 
-    let log_text = String::from_utf8_lossy(&logs.0.lock().unwrap()).to_string();
+    let log_text = logs.contents();
     assert!(
         log_text.contains("idx_guard_write") && log_text.contains("unlock"),
         "expected index name and recovery command in warning, got: {log_text}"

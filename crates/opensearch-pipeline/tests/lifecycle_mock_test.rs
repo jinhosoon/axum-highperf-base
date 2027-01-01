@@ -861,35 +861,25 @@ async fn assert_init_writerless_fifo_exits_on_signal(sig: &str) {
     let state = Arc::new(Mutex::new(LifecycleMockState::default()));
     let (addr, handle) = spawn_lifecycle_mock(state.clone()).await;
 
-    let fifo_path = std::env::temp_dir().join(format!(
-        "a1_init_fifo_{}_{}.fifo",
-        sig.to_ascii_lowercase(),
-        uuid::Uuid::new_v4().simple()
-    ));
-    let mkfifo_status = Command::new("mkfifo")
-        .arg(&fifo_path)
-        .status()
-        .expect("create FIFO");
-    assert!(mkfifo_status.success());
+    let fifo = common::fifo::TestFifo::create(&format!("a1_init_fifo_{}", sig.to_ascii_lowercase()));
 
     let bin = env!("CARGO_BIN_EXE_opensearch-pipeline");
-    let mut child = Command::new(bin)
-        .args([
-            "init",
-            "--alias",
-            "papers",
-            "--file",
-            fifo_path.to_str().unwrap(),
-        ])
-        .env("OPENSEARCH_ALLOW_INSECURE", "1")
-        .env("OPENSEARCH_URL", format!("http://{addr}"))
-        .env_remove("OPENSEARCH_API_KEY")
-        .env_remove("OPENSEARCH_USER")
-        .env_remove("OPENSEARCH_PASSWORD")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn opensearch-pipeline init FIFO child");
+    let mut cmd = Command::new(bin);
+    cmd.args([
+        "init",
+        "--alias",
+        "papers",
+        "--file",
+        fifo.to_str().unwrap(),
+    ])
+    .env("OPENSEARCH_ALLOW_INSECURE", "1")
+    .env("OPENSEARCH_URL", format!("http://{addr}"))
+    .env_remove("OPENSEARCH_API_KEY")
+    .env_remove("OPENSEARCH_USER")
+    .env_remove("OPENSEARCH_PASSWORD")
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let child = common::fifo::ChildGuard::spawn(&mut cmd);
 
     // Wait until HEAD /{alias} completes (init is now entering pre-check File::open on the FIFO).
     for _ in 0..100 {
@@ -905,32 +895,9 @@ async fn assert_init_writerless_fifo_exits_on_signal(sig: &str) {
 
     tokio::time::sleep(Duration::from_millis(60)).await;
 
-    let pid = child.id().to_string();
-    let kill_status = Command::new("kill")
-        .args(["-s", sig, &pid])
-        .status()
-        .expect("send signal to init FIFO child");
-    assert!(kill_status.success());
-
-    let mut exited = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while tokio::time::Instant::now() < deadline {
-        if child.try_wait().expect("try_wait init child").is_some() {
-            exited = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    if !exited {
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = std::fs::remove_file(&fifo_path);
-        handle.abort();
-        panic!("init FIFO process did not exit within 3s after SIG{sig}");
-    }
-
-    let output = child.wait_with_output().expect("collect init FIFO output");
-    let _ = std::fs::remove_file(&fifo_path);
+    let output = child
+        .send_signal_and_wait_exit(sig, Duration::from_secs(3), "init FIFO process")
+        .await;
 
     assert!(
         !output.status.success(),

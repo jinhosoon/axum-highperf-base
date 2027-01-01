@@ -1010,7 +1010,7 @@ async fn mock_ingest_retries_refresh_restore_when_dropped_during_restore() {
 
 #[cfg(unix)]
 async fn assert_fifo_ingest_exits_on_signal(sig: &str, open_writer: bool) {
-    use tokio::io::AsyncWriteExt;
+    use std::io::Write;
 
     let state = Arc::new(Mutex::new(MockState {
         index_created: true,
@@ -1018,39 +1018,42 @@ async fn assert_fifo_ingest_exits_on_signal(sig: &str, open_writer: bool) {
     }));
     let (addr, server_handle) = spawn_mock_opensearch(state.clone()).await;
 
-    let fifo_path = std::env::temp_dir().join(format!(
-        "a1_fifo_{}_{}.fifo",
-        sig.to_ascii_lowercase(),
-        uuid::Uuid::new_v4().simple()
-    ));
-    let mkfifo_status = Command::new("mkfifo")
-        .arg(&fifo_path)
-        .status()
-        .expect("create FIFO");
-    assert!(mkfifo_status.success());
+    let fifo = common::fifo::TestFifo::create(&format!("a1_fifo_{}", sig.to_ascii_lowercase()));
+    let writer_guard = open_writer.then(|| {
+        let mut writer = fifo.open_read_write();
+        let rec = paper_jsonl_line(
+            "0704.0001",
+            "['hep-ph']",
+            REAL_ARXIV_PAPERS[0].0,
+            REAL_ARXIV_PAPERS[0].1,
+        );
+        writeln!(writer, "{rec}").expect("write one line to FIFO");
+        writer.flush().expect("flush FIFO");
+        // Keep O_RDWR handle alive until after child exits so read_until stays stalled.
+        writer
+    });
 
     let bin = env!("CARGO_BIN_EXE_opensearch-pipeline");
-    let mut child = Command::new(bin)
-        .args([
-            "ingest",
-            "--index",
-            "arxiv_fifo",
-            "--file",
-            fifo_path.to_str().unwrap(),
-            "--batch-docs",
-            "10",
-            "--concurrency",
-            "1",
-        ])
-        .env("OPENSEARCH_ALLOW_INSECURE", "1")
-        .env("OPENSEARCH_URL", format!("http://{addr}"))
-        .env_remove("OPENSEARCH_API_KEY")
-        .env_remove("OPENSEARCH_USER")
-        .env_remove("OPENSEARCH_PASSWORD")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn opensearch-pipeline FIFO child");
+    let mut cmd = Command::new(bin);
+    cmd.args([
+        "ingest",
+        "--index",
+        "arxiv_fifo",
+        "--file",
+        fifo.to_str().unwrap(),
+        "--batch-docs",
+        "10",
+        "--concurrency",
+        "1",
+    ])
+    .env("OPENSEARCH_ALLOW_INSECURE", "1")
+    .env("OPENSEARCH_URL", format!("http://{addr}"))
+    .env_remove("OPENSEARCH_API_KEY")
+    .env_remove("OPENSEARCH_USER")
+    .env_remove("OPENSEARCH_PASSWORD")
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let child = common::fifo::ChildGuard::spawn(&mut cmd);
 
     // Wait until refresh_interval "-1" is applied (child is entering open/read on FIFO)
     for _ in 0..100 {
@@ -1061,63 +1064,16 @@ async fn assert_fifo_ingest_exits_on_signal(sig: &str, open_writer: bool) {
     }
     assert_eq!(state.lock().await.refresh_intervals, vec!["-1"]);
 
-    let writer_guard = if open_writer {
-        let mut writer = tokio::time::timeout(
-            Duration::from_secs(2),
-            tokio::fs::OpenOptions::new()
-                .write(true)
-                .open(&fifo_path),
-        )
-        .await
-        .expect("writer open timed out")
-        .expect("open FIFO writer");
-        let rec = paper_jsonl_line(
-            "0704.0001",
-            "['hep-ph']",
-            REAL_ARXIV_PAPERS[0].0,
-            REAL_ARXIV_PAPERS[0].1,
-        );
-        writer
-            .write_all(format!("{rec}\n").as_bytes())
-            .await
-            .expect("write one line to FIFO");
-        writer.flush().await.expect("flush FIFO");
-        // Keep writer alive until after the child process exits so read_until stays stalled.
-        Some(writer)
-    } else {
-        None
-    };
-
     tokio::time::sleep(Duration::from_millis(60)).await;
 
-    let pid = child.id().to_string();
-    let kill_status = Command::new("kill")
-        .args(["-s", sig, &pid])
-        .status()
-        .expect("send signal to FIFO child");
-    assert!(kill_status.success());
-
-    let mut exited = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while tokio::time::Instant::now() < deadline {
-        if child.try_wait().expect("try_wait child").is_some() {
-            exited = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    if !exited {
-        let _ = child.kill();
-        let _ = child.wait();
-        drop(writer_guard);
-        let _ = std::fs::remove_file(&fifo_path);
-        server_handle.abort();
-        panic!("FIFO ingest process did not exit within 3s after SIG{sig} (open_writer={open_writer})");
-    }
-
-    let output = child.wait_with_output().expect("collect FIFO child output");
+    let output = child
+        .send_signal_and_wait_exit(
+            sig,
+            Duration::from_secs(3),
+            &format!("FIFO ingest process (open_writer={open_writer})"),
+        )
+        .await;
     drop(writer_guard);
-    let _ = std::fs::remove_file(&fifo_path);
 
     assert!(
         !output.status.success(),
